@@ -91,6 +91,8 @@ class ShardTopBlockDescrQ final : public ShardTopBlockDescrQBase {
     return catchain_seqno_;
   }
   std::vector<BlockIdExt> get_prev_at(int pos) const;
+  td::Result<Ref<block::McShardHash>> check_queue_dependency(ShardIdFull destination, Ref<MasterchainState> state,
+                                                             LogicalTime start_lt, UnixTime now) const;
   Ref<block::McShardHash> get_prev_descr(int pos, int sum_cnt = 0) const;
   Ref<block::McShardHash> get_top_descr(int sum_cnt = 0) const {
     return get_prev_descr(0, sum_cnt);

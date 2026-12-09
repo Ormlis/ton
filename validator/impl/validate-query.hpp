@@ -233,6 +233,8 @@ class ValidateQuery : public td::actor::Actor {
   td::RefInt256 masterchain_create_fee_, basechain_create_fee_;
 
   std::vector<block::McShardDescr> neighbors_;
+  std::map<ShardIdFull, LogicalTime> registered_neighbor_end_lt_;
+  block::DirectProcessedInfo imported_direct_ranges_;
   std::map<ShardIdFull, BlockIdExt> neighbor_refs_;
   std::map<BlockSeqno, Ref<MasterchainStateQ>> aux_mc_states_;
 

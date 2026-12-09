@@ -19,6 +19,6 @@
 namespace ton {
 
 // See doc/GlobalVersions.md
-constexpr int SUPPORTED_VERSION = 18;
+constexpr int SUPPORTED_VERSION = 20;
 
 }  // namespace ton

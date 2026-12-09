@@ -25,6 +25,7 @@
 #include "block/block-parse.h"
 #include "block/block.h"
 #include "block/mc-config.h"
+#include "block/neighbor-refs.h"
 #include "block/validator-set.h"
 #include "crypto/openssl/rand.hpp"
 #include "td/actor/SharedFuture.h"
@@ -852,6 +853,40 @@ void Collator::after_get_shard_blocks(td::Result<std::vector<Ref<ShardTopBlockDe
   check_pending();
 }
 
+void Collator::select_ready_neighbors() {
+  auto candidates = std::move(ready_neighbors_);
+  if (candidates.empty() || !full_collated_data_ || !allow_early_import_ || workchain() != basechainId ||
+      !shard_.is_split() || params_.is_hardfork || params_.is_fake || params_.attempt_idx || after_merge_ ||
+      after_split_ || before_split_) {
+    return;
+  }
+  const auto limit = std::min(block::max_neighbor_refs, processed_upto_->direct.available_neighbor_refs());
+  for (const auto& ready : candidates) {
+    if (direct_queues_.size() >= limit || internal_msg_timeout_.is_in_past()) {
+      break;
+    }
+    if (ready.certificate.is_null() || ready.proof.is_null() || !ready.proof->is_local_ ||
+        ready.certificate->block_id() != ready.proof->block_id_) {
+      continue;
+    }
+    Ref<ShardTopBlockDescrQ> cert{ready.certificate};
+    const auto source = cert->shard();
+    if (direct_queues_.contains(source)) {
+      continue;
+    }
+    auto anchor = config_->get_shard_hash(source);
+    if (anchor.is_null() || cert->block_id().seqno() <= anchor->seqno()) {
+      continue;
+    }
+    auto head = cert->check_queue_dependency(shard_, mc_state_, start_lt, now_);
+    if (head.is_error()) {
+      continue;
+    }
+    used_shard_block_descr_.push_back({cert, 0});
+    direct_queues_.emplace(source, DirectQueue{head.move_as_ok(), ready.proof, anchor->end_lt()});
+  }
+}
+
 /**
  * Callback function called after retrieving storage stat cache.
  *
@@ -1007,6 +1042,7 @@ bool Collator::request_neighbor_msg_queues() {
   assert(config_ && shard_conf_);
   auto neighbor_list = shard_conf_->get_neighbor_shard_hash_ids(shard_);
   LOG(DEBUG) << "got a preliminary list of " << neighbor_list.size() << " neighbors for " << shard_;
+  std::vector<BlockIdExt> top_blocks;
   for (ton::BlockId blk_id : neighbor_list) {
     if (blk_id.seqno == 0 && blk_id.shard_full() != shard_) {
       continue;
@@ -1019,16 +1055,15 @@ bool Collator::request_neighbor_msg_queues() {
       return fatal_error(-667, "invalid block id "s + shard_ptr->blk_.to_str() +
                                    " returned in information for neighbor " + blk_id.to_str());
     }
-    neighbors_.emplace_back(*shard_ptr);
-  }
-  std::vector<BlockIdExt> top_blocks;
-  unsigned i = 0;
-  for (block::McShardDescr& descr : neighbors_) {
-    LOG(DEBUG) << "neighbor #" << i << " : " << descr.blk_;
-    if (prev_block_idx(descr.blk_) == -1) {
-      top_blocks.push_back(descr.blk_);
+    auto direct = direct_queues_.find(blk_id.shard_full());
+    if (direct != direct_queues_.end()) {
+      neighbors_.emplace_back(*direct->second.head);
+      continue;
     }
-    ++i;
+    neighbors_.emplace_back(*shard_ptr);
+    if (prev_block_idx(shard_ptr->blk_) == -1) {
+      top_blocks.push_back(shard_ptr->blk_);
+    }
   }
   ++pending;
   auto token = perf_log_.start_action("neighbor_msg_queues");
@@ -1106,6 +1141,8 @@ void Collator::got_neighbor_msg_queues(td::Result<std::map<BlockIdExt, Ref<OutMs
     if (int prev_idx = prev_block_idx(descr.blk_); prev_idx >= 0) {
       got_neighbor_msg_queue(
           i, Ref<OutMsgQueueProof>{true, descr.blk_, prev_states[prev_idx]->root_cell(), td::Ref<vm::Cell>{}, true});
+    } else if (auto direct = direct_queues_.find(descr.shard()); direct != direct_queues_.end()) {
+      got_neighbor_msg_queue(i, direct->second.proof);
     } else {
       auto it = res.find(descr.blk_);
       if (it == res.end()) {
@@ -1851,6 +1888,7 @@ bool Collator::do_preinit() {
   if (!init_block_limits()) {
     return fatal_error("cannot initialize block limits");
   }
+  select_ready_neighbors();
   if (!request_neighbor_msg_queues()) {
     return false;
   }
@@ -4162,6 +4200,10 @@ bool Collator::process_inbound_message(Ref<vm::CellSlice> enq_msg, ton::LogicalT
     ++neighbor_stats.skipped_msgs;
     return true;
   }
+  auto direct = direct_queues_.find(src_nb.shard());
+  if (direct != direct_queues_.end() && enqueued_lt >= direct->second.registered_end_lt) {
+    imported_direct_ranges_.observe(shard_.shard, src_nb.shard(), src_nb.end_lt(), {lt, enq_msg_descr.hash_});
+  }
   // 6.1. check whether we have already processed this message by IHR
   //      (then create a msg_discard_fin InMsg and remove record from IhrPendingInfo)
   // .. TODO ..
@@ -6100,6 +6142,10 @@ bool Collator::update_processed_upto() {
              !processed_upto_->insert_infty(ref_mc_seqno, config_->lt - 1)) {
     return fatal_error("cannot update our ProcessedUpto to reflect that all original inbound queues are empty");
   }
+  if (!imported_direct_ranges_.entries.empty() || !processed_upto_->direct.entries.empty()) {
+    processed_upto_->direct.combine(imported_direct_ranges_);
+    processed_upto_->direct.prune(processed_upto_->list, ref_mc_seqno, *shard_conf_);
+  }
   return processed_upto_->compactify();
 }
 
@@ -6219,6 +6265,15 @@ bool Collator::compute_total_balance() {
 bool Collator::create_block_info(Ref<vm::Cell>& block_info) {
   vm::CellBuilder cb, cb2;
   bool mc = is_masterchain();
+  block::NeighborRefs neighbor_refs;
+  for (const auto& [shard, queue] : direct_queues_) {
+    neighbor_refs.emplace(shard, queue.head->blk_);
+  }
+  Ref<vm::Cell> neighbor_root;
+  if (!block::pack_neighbor_refs(neighbor_refs, neighbor_root)) {
+    return fatal_error("cannot encode neighbor block references");
+  }
+  unsigned info_flags = unsigned(report_version_) | (neighbor_root.not_null() ? 2U : 0U);
   td::uint32 val_hash = params_.is_hardfork ? 0 : params_.validator_set->get_validator_set_hash();
   CatchainSeqno cc_seqno = params_.is_hardfork ? 0 : params_.validator_set->get_catchain_seqno();
   return cb.store_long_bool(0x9bc7a987, 32)                         // block_info#9bc7a987
@@ -6231,7 +6286,7 @@ bool Collator::create_block_info(Ref<vm::Cell>& block_info) {
          && cb.store_bool_bool(want_merge_)                         // want_merge:Bool
          && cb.store_bool_bool(is_key_block_)                       // key_block:Bool
          && cb.store_bool_bool(params_.is_hardfork)                 // vert_seqno_incr:(## 1)
-         && cb.store_long_bool((int)report_version_, 8)             // flags:(## 8)
+         && cb.store_long_bool(info_flags, 8)                       // flags:(## 8)
          && cb.store_long_bool(new_block_seqno, 32)                 // seq_no:#
          && cb.store_long_bool(vert_seqno_, 32)                     // vert_seq_no:#
          && block::ShardId{shard_}.serialize(cb)                    // shard:ShardIdent
@@ -6250,7 +6305,7 @@ bool Collator::create_block_info(Ref<vm::Cell>& block_info) {
          && (!params_.is_hardfork ||                                // prev_vert_ref:vert_seqno_incr?..
              (store_master_ref(cb2)                                 //
               && cb.store_builder_ref_bool(std::move(cb2))))        // .. ^(BlkPrevInfo 0)
-         && cb.finalize_to(block_info);
+         && (neighbor_root.is_null() || cb.store_ref_bool(neighbor_root)) && cb.finalize_to(block_info);
 }
 
 /**

@@ -145,6 +145,13 @@ class Collator final : public td::actor::Actor {
   std::map<ShardIdFull, td::int32> neighbor_msg_queues_limits_;
   std::vector<ReadyNeighborQueue> ready_neighbors_;
   std::vector<block::McShardDescr> neighbors_;
+  block::DirectProcessedInfo imported_direct_ranges_;
+  struct DirectQueue {
+    Ref<block::McShardHash> head;
+    Ref<OutMsgQueueProof> proof;
+    LogicalTime registered_end_lt;
+  };
+  std::map<ShardIdFull, DirectQueue> direct_queues_;
   std::unique_ptr<block::OutputQueueMerger> nb_out_msgs_;
   std::vector<ton::StdSmcAddress> special_smcs;
   Ref<vm::Cell> prev_block_root;
@@ -301,6 +308,7 @@ class Collator final : public td::actor::Actor {
   bool fix_processed_upto(block::MsgProcessedUptoCollection& upto);
   void got_neighbor_msg_queues(td::Result<std::map<BlockIdExt, Ref<OutMsgQueueProof>>> R, td::PerfLogAction token);
   void got_neighbor_msg_queue(unsigned i, Ref<OutMsgQueueProof> res);
+  void select_ready_neighbors();
   void got_out_queue_size(size_t i, td::Result<td::uint64> res);
   void got_prev_global_balance(td::Result<td::RefInt256> res, td::PerfLogAction token);
   bool adjust_shard_config();

@@ -1738,8 +1738,14 @@ bool ValidateQuery::split_prev_state(block::ShardState& ss) {
 bool ValidateQuery::unpack_next_state() {
   LOG(DEBUG) << "unpacking new state";
   REJECT_UNLESS(state_root_.not_null());
-  auto res = ns_.unpack_state_ext(id_, state_root_, global_id_, mc_seqno_, before_split_, false,
-                                  [](ton::BlockSeqno mc_seqno) { return true; }, /*direct_limit=*/0);
+  REJECT_UNLESS(ps_.processed_upto_);
+  if (neighbor_refs_.size() > ps_.processed_upto_->direct.available_neighbor_refs()) {
+    return reject_query("too many direct queue references for the inherited cursor");
+  }
+  auto direct_limit = ps_.processed_upto_->direct.entries.size() + neighbor_refs_.size();
+  auto res = ns_.unpack_state_ext(
+      id_, state_root_, global_id_, mc_seqno_, before_split_, false, [](ton::BlockSeqno mc_seqno) { return true; },
+      direct_limit);
   if (res.is_error()) {
     return reject_query("cannot unpack new state", std::move(res));
   }
@@ -1771,6 +1777,9 @@ bool ValidateQuery::unpack_next_state() {
  */
 bool ValidateQuery::request_neighbor_queues() {
   REJECT_UNLESS(new_shard_conf_);
+  if (!neighbor_refs_.empty() && (!full_collated_data_ || !top_shard_descr_dict_)) {
+    return reject_query("direct queue references require neighbor certificates and full queue proofs");
+  }
   auto neighbor_list = new_shard_conf_->get_neighbor_shard_hash_ids(shard_);
   LOG(DEBUG) << "got a preliminary list of " << neighbor_list.size() << " neighbors for " << shard_;
   for (ton::BlockId blk_id : neighbor_list) {
@@ -1785,7 +1794,38 @@ bool ValidateQuery::request_neighbor_queues() {
       return reject_query("invalid block id "s + shard_ptr->blk_.to_str() + " returned in information for neighbor " +
                           blk_id.to_str());
     }
-    neighbors_.emplace_back(*shard_ptr);
+    auto ref = neighbor_refs_.find(blk_id.shard_full());
+    if (ref == neighbor_refs_.end()) {
+      neighbors_.emplace_back(*shard_ptr);
+      continue;
+    }
+    td::BitArray<96> key;
+    key.bits().store_int(blk_id.workchain, 32);
+    (key.bits() + 32).store_uint(blk_id.shard, 64);
+    auto proof = top_shard_descr_dict_->lookup_delete_ref(key);
+    if (proof.is_null()) {
+      return reject_query("missing certified direct queue reference for "s + ref->second.to_str());
+    }
+    auto cert = ShardTopBlockDescrQ::fetch(std::move(proof));
+    if (cert.is_error()) {
+      return reject_query("invalid direct queue certificate", cert.move_as_error());
+    }
+    if (cert.ok()->block_id() != ref->second) {
+      return reject_query("direct queue certificate block id mismatch");
+    }
+    auto head = cert.ok()->check_queue_dependency(shard_, mc_state_, start_lt_, now_);
+    if (head.is_error()) {
+      return reject_query("invalid direct queue reference", head.move_as_error());
+    }
+    max_shard_lt_ = std::max(max_shard_lt_, head.ok()->end_lt());
+    neighbors_.emplace_back(*head.ok());
+    registered_neighbor_end_lt_.emplace(ref->first, shard_ptr->end_lt());
+  }
+  if (registered_neighbor_end_lt_.size() != neighbor_refs_.size()) {
+    return reject_query("queue reference outside the masterchain neighbor set");
+  }
+  if (!is_masterchain() && allow_early_import_ && top_shard_descr_dict_ && !top_shard_descr_dict_->is_empty()) {
+    return reject_query("extraneous neighbor certificate in collated data");
   }
   int i = 0;
   if (full_collated_data_) {
@@ -4094,6 +4134,11 @@ bool ValidateQuery::check_imported_message(Ref<vm::Cell> msg_env) {
                                       << " and lt=" << created_lt
                                       << " has been already imported by a previous block of this shardchain");
       }
+      auto registered = registered_neighbor_end_lt_.find(nb.shard());
+      if (registered != registered_neighbor_end_lt_.end() && enq_msg_descr.enqueued_lt_ >= registered->second) {
+        imported_direct_ranges_.observe(shard_.shard, nb.shard(), nb.end_lt(),
+                                        {enq_msg_descr.lt_, enq_msg_descr.hash_});
+      }
       update_max_processed_lt_hash(enq_msg_descr.lt_, enq_msg_descr.hash_);
       return true;
     }
@@ -5405,6 +5450,24 @@ bool ValidateQuery::check_processed_upto() {
   } else {
     claimed_proc_lt_ = 0;
     claimed_proc_hash_.set_zero();
+  }
+  if (!ns_.processed_upto_->direct.entries.empty() || !ps_.processed_upto_->direct.entries.empty() ||
+      !imported_direct_ranges_.entries.empty()) {
+    if (!allow_early_import_ || is_masterchain()) {
+      return reject_query("direct queue cursor is not enabled for this block");
+    }
+    auto expected = ps_.processed_upto_->direct;
+    expected.combine(imported_direct_ranges_);
+    expected.prune(ns_.processed_upto_->list, mc_seqno_, *new_shard_conf_);
+    if (ns_.processed_upto_->direct.entries != expected.entries) {
+      return reject_query("new direct queue cursor differs from the authenticated imports");
+    }
+    // An early import can precede the last message of an older MC-only view. Its new
+    // source-specific cursor records the update even if the legacy cursor stays unchanged.
+    if (!upd && !imported_direct_ranges_.entries.empty()) {
+      claimed_proc_lt_ = proc_lt_;
+      claimed_proc_hash_ = proc_hash_;
+    }
   }
   LOG(INFO) << "ProcessedInfo claims to have processed all inbound messages up to (" << claimed_proc_lt_ << ","
             << claimed_proc_hash_.to_hex() << ")";

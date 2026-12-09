@@ -514,6 +514,40 @@ td::Result<int> ShardTopBlockDescrQ::validate(BlockIdExt last_mc_block_id, Ref<M
   return res;
 }
 
+td::Result<Ref<block::McShardHash>> ShardTopBlockDescrQ::check_queue_dependency(ShardIdFull destination,
+                                                                                Ref<MasterchainState> state,
+                                                                                LogicalTime start_lt,
+                                                                                UnixTime now) const {
+  if (destination.workchain != basechainId || shard().workchain != destination.workchain ||
+      shard_intersects(destination, shard()) || !block::ShardConfig::is_neighbor(destination, shard()) || is_fake_ ||
+      sig_set_.is_null() || !sig_set_->is_final() || before_split_ || generated_at() > now) {
+    return td::Status::Error("ineligible direct queue dependency");
+  }
+  auto config = Ref<MasterchainStateQ>(state)->get_config();
+  for (auto id : {destination, shard()}) {
+    auto tip = config->get_shard_hash(id);
+    if (tip.is_null() || (id == shard() && tip->seqno() == 0) || tip->before_split() || tip->before_merge() ||
+        !tip->is_fsm_none()) {
+      return td::Status::Error("queue dependency crosses a shard topology transition");
+    }
+  }
+  int flags = 0;
+  TRY_RESULT(len, prevalidate(state->get_block_id(), state, fail_new | fail_too_new, flags));
+  auto head = get_top_descr(len);
+  if (head.is_null()) {
+    return td::Status::Error("missing queue dependency header");
+  }
+  if (head->end_lt() >= start_lt) {
+    return td::Status::Error("direct queue reference violates block time order");
+  }
+  TRY_RESULT(single,
+             config->may_update_shard_block_info(head, get_prev_at(len), config->lt + config->get_max_lt_growth()));
+  if (!single) {
+    return td::Status::Error("queue dependency requires a sibling update");
+  }
+  return head;
+}
+
 std::vector<BlockIdExt> ShardTopBlockDescrQ::get_prev_at(int pos) const {
   if (!is_valid() || pos < 0 || (unsigned)pos > size()) {
     return {};
