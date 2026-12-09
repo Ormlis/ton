@@ -196,6 +196,7 @@ set(BLOCK_SOURCE
   block/block-parse.cpp
   block/check-proof.cpp
   block/mc-config.cpp
+  block/neighbor-refs.cpp
   block/output-queue-merger.cpp
   block/transaction.cpp
   block/account-storage-stat.h

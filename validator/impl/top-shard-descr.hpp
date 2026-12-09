@@ -77,6 +77,12 @@ class ShardTopBlockDescrQ final : public ShardTopBlockDescrQBase {
   const std::vector<BlockIdExt>& get_chain_blocks() const override {
     return chain_blk_ids_;
   }
+  bool has_dependencies() const {
+    return !dependencies_.empty();
+  }
+  td::Span<BlockIdExt> dependencies(unsigned link) const {
+    return link < dependencies_.size() ? td::Span<BlockIdExt>{dependencies_[link]} : td::Span<BlockIdExt>{};
+  }
   UnixTime generated_at() const override {
     return gen_utime_;
   }
@@ -135,6 +141,7 @@ class ShardTopBlockDescrQ final : public ShardTopBlockDescrQBase {
   std::vector<Ref<vm::Cell>> proof_roots_;
   std::vector<BlockIdExt> chain_blk_ids_;
   std::vector<BlockIdExt> chain_mc_blk_ids_;
+  std::vector<std::vector<BlockIdExt>> dependencies_;
   std::vector<BlockIdExt> link_prev_;
   std::vector<std::pair<block::CurrencyCollection, block::CurrencyCollection>> chain_fees_;
   std::vector<td::Bits256> creators_;
@@ -149,6 +156,16 @@ class ShardTopBlockDescrQ final : public ShardTopBlockDescrQBase {
 
   enum ResFlags { invalid = 1, vset_cur = 4, vset_next = 8, sig_ok = 16, sig_bad = 32 };
 };
+
+struct ShardRegistration {
+  Ref<ShardTopBlockDescrQ> descr;
+  int count;
+};
+using ShardRegistrations = std::vector<ShardRegistration>;
+
+std::vector<size_t> uncovered_shard_registrations(const ShardRegistrations& updates, const block::ShardConfig& previous,
+                                                  Ref<vm::Cell> epoch_blocks);
+td::Result<Ref<vm::Cell>> extend_shard_epoch(Ref<vm::Cell> previous, const ShardRegistrations& updates);
 
 class ValidateShardTopBlockDescr : public td::actor::Actor {
  public:

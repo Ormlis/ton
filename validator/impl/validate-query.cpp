@@ -23,6 +23,7 @@
 #include "block/block-db.h"
 #include "block/block-parse.h"
 #include "block/block.h"
+#include "block/neighbor-refs.h"
 #include "block/output-queue-merger.h"
 #include "block/validator-set.h"
 #include "common/errorlog.h"
@@ -597,6 +598,13 @@ bool ValidateQuery::init_parse() {
   if (shard != shard_) {
     return reject_query("shard mismatch in the block header");
   }
+  if (!block::unpack_neighbor_refs(info.neighbor_refs, neighbor_refs_)) {
+    return reject_query("invalid neighbor block references");
+  }
+  if (!neighbor_refs_.empty() && (shard_.workchain != basechainId || info.after_split || info.after_merge ||
+                                  info.before_split || info.vert_seqno_incr)) {
+    return reject_query("neighbor references in a transition or non-basechain block");
+  }
   state_update_ = blk.state_update;
   vm::CellSlice upd_cs{vm::NoVm(), blk.state_update};
   if (!(upd_cs.is_special() && upd_cs.prefetch_long(8) == 4  // merkle update
@@ -1130,6 +1138,10 @@ bool ValidateQuery::try_unpack_mc_state() {
     allow_same_timestamp_ = global_version_ >= 13;
     store_dispatch_queue_balance_ = global_version_ >= 16;
     check_global_balance_ = global_version_ >= 17 && shard_.is_masterchain() && !is_fake_;
+    allow_early_import_ = global_version_ >= 20;
+    if (!allow_early_import_ && !neighbor_refs_.empty()) {
+      return reject_query("neighbor block references are not enabled");
+    }
     prev_key_block_exists_ = config_->get_last_key_block(prev_key_block_, prev_key_block_lt_);
     if (prev_key_block_exists_) {
       prev_key_block_seqno_ = prev_key_block_.seqno();
@@ -2203,6 +2215,9 @@ bool ValidateQuery::check_one_shard(const block::McShardHash& info, const block:
                               descr->funds_created_.to_str());
         }
       }
+      if (allow_early_import_) {
+        registered_shard_blocks_.push_back({sh_bd, chain_len});
+      }
       // register shard block creators
       register_shard_block_creators(sh_bd->get_creator_list(chain_len));
       // ...
@@ -2393,6 +2408,16 @@ bool ValidateQuery::check_shard_layout() {
         return 0;
       })) {
     return reject_query("new shard configuration is invalid");
+  }
+  if (allow_early_import_) {
+    block::gen::McStateExtra::Record extra;
+    REJECT_UNLESS(tlb::unpack_cell(ps_.mc_state_extra_, extra));
+    auto missing =
+        uncovered_shard_registrations(registered_shard_blocks_, *old_shard_conf_, extra.r1.shard_epoch_blocks);
+    if (!missing.empty()) {
+      return reject_query(PSTRING() << "uncovered neighbor dependency for registered shard block "
+                                    << registered_shard_blocks_[missing.front()].descr->block_id());
+    }
   }
   auto wc_list = old_shard_conf_->get_workchains();
   for (auto x : wc_list) {
@@ -7275,8 +7300,8 @@ bool ValidateQuery::check_mc_state_extra() {
   // masterchain_state_extra#cc26
   // shard_hashes:ShardHashes and config:ConfigParams has been checked separately
   // ...
-  // flags:(## 16) { flags <= 1 }
-  if (new_extra.r1.flags & ~1) {
+  // flags:(## 16) { flags <= 3 }
+  if (new_extra.r1.flags & ~3) {
     return reject_query(PSTRING() << "new McStateExtra has non-zero (unsupported) extension flags "
                                   << new_extra.r1.flags << "; validator too old?");
   }
@@ -7284,6 +7309,19 @@ bool ValidateQuery::check_mc_state_extra() {
     return reject_query(PSTRING() << "new McStateExtra has extension flags " << new_extra.r1.flags
                                   << " but active configuration defines create_stats_enabled="
                                   << create_stats_enabled_);
+  }
+  Ref<vm::Cell> expected_history;
+  if (allow_early_import_ && !update_shard_cc_) {
+    auto history = extend_shard_epoch(old_extra.r1.shard_epoch_blocks, registered_shard_blocks_);
+    if (history.is_error()) {
+      return reject_query("cannot update registered shard block history", history.move_as_error());
+    }
+    expected_history = history.move_as_ok();
+  }
+  const auto& actual_history = new_extra.r1.shard_epoch_blocks;
+  if (expected_history.not_null() != actual_history.not_null() ||
+      (expected_history.not_null() && expected_history->get_hash() != actual_history->get_hash())) {
+    return reject_query("incorrect history of shard blocks registered in this epoch");
   }
   // validator_info:ValidatorInfo
   // (already checked in check_mc_validator_info())

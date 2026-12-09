@@ -18,6 +18,7 @@
 #include "block/block-auto.h"
 #include "block/block-parse.h"
 #include "block/mc-config.h"
+#include "block/neighbor-refs.h"
 #include "ton/ton-io.hpp"
 #include "vm/cells/MerkleProof.h"
 
@@ -50,6 +51,10 @@ td::Result<td::Ref<vm::Cell>> WaitBlockData::generate_block_proof_root(BlockIdEx
         tlb::unpack_cell(std::move(blk.extra), extra) && block::gen::t_ValueFlow.force_validate_ref(blk.value_flow) &&
         (!info.not_master || tlb::unpack_cell(info.master_ref, mcref)))) {
     return td::Status::Error("cannot unpack block header");
+  }
+  block::NeighborRefs neighbor_refs;
+  if (!block::unpack_neighbor_refs(info.neighbor_refs, neighbor_refs)) {
+    return td::Status::Error("invalid neighbor references in block proof");
   }
   if (info.not_master != !shard.is_masterchain()) {
     return td::Status::Error("block has invalid not_master flag in its header");

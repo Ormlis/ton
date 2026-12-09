@@ -20,6 +20,7 @@
 #include "block/block-auto.h"
 #include "block/block-parse.h"
 #include "block/block.h"
+#include "block/neighbor-refs.h"
 #include "interfaces/validator-manager.h"
 #include "ton/ton-io.hpp"
 #include "ton/ton-tl.hpp"
@@ -185,6 +186,10 @@ bool AcceptBlockQuery::create_new_proof() {
   if (blk_id != id_.id) {
     return fatal_error("block header corresponds to another block id: expected "s + id_.id.to_str() + ", found " +
                        blk_id.to_str());
+  }
+  block::NeighborRefs neighbor_refs;
+  if (!block::unpack_neighbor_refs(info.neighbor_refs, neighbor_refs)) {
+    return fatal_error("invalid neighbor references in block proof");
   }
   if (info.after_merge + 1U != prev_.size()) {
     return fatal_error(PSTRING() << "block header of " << id_ << " announces " << info.after_merge + 1

@@ -476,7 +476,7 @@ block_info#9bc7a987 version:uint32
   after_split:(## 1)
   want_split:Bool want_merge:Bool
   key_block:Bool vert_seqno_incr:(## 1)
-  flags:(## 8) { flags <= 1 }
+  flags:(## 8) { flags <= 3 }
   seq_no:# vert_seq_no:# { vert_seq_no >= vert_seqno_incr }
   { prev_seq_no:# } { ~prev_seq_no + 1 = seq_no }
   shard:ShardIdent gen_utime:uint32
@@ -489,6 +489,7 @@ block_info#9bc7a987 version:uint32
   master_ref:not_master?^BlkMasterInfo
   prev_ref:^(BlkPrevInfo after_merge)
   prev_vert_ref:vert_seqno_incr?^(BlkPrevInfo 0)
+  neighbor_refs:flags . 1?^(Hashmap 96 BlockIdExt)
   = BlockInfo;
 
 prev_blk_info$_ prev:ExtBlkRef = BlkPrevInfo 0;
@@ -594,15 +595,19 @@ creator_info#4 mc_blocks:Counters shard_blocks:Counters = CreatorStats;
 block_create_stats#17 counters:(HashmapE 256 CreatorStats) = BlockCreateStats;
 block_create_stats_ext#34 counters:(HashmapAugE 256 CreatorStats uint32) = BlockCreateStats;
 
+// key is [ wc:int32 shard:uint64 seqno:uint32 ]
+_ (Hashmap 128 [ root_hash:bits256 file_hash:bits256 ]) = ShardEpochBlocks;
+
 masterchain_state_extra#cc26
   shard_hashes:ShardHashes
   config:ConfigParams
-  ^[ flags:(## 16) { flags <= 1 }
+  ^[ flags:(## 16) { flags <= 3 }
      validator_info:ValidatorInfo
      prev_blocks:OldMcBlocksInfo
      after_key_block:Bool
      last_key_block:(Maybe ExtBlkRef)
-     block_create_stats:(flags . 0)?BlockCreateStats ]
+     block_create_stats:(flags . 0)?BlockCreateStats
+     shard_epoch_blocks:(flags . 1)?^ShardEpochBlocks ]
   global_balance:CurrencyCollection
 = McStateExtra;
 

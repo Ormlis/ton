@@ -895,6 +895,7 @@ bool Collator::unpack_last_mc_state() {
   deferring_messages_enabled_ = config_->has_capability(ton::capDeferMessages);
   allow_same_timestamp_ = global_version_ >= 13;
   store_dispatch_queue_balance_ = global_version_ >= 16;
+  allow_early_import_ = global_version_ >= 20;
   full_collated_data_ = config_->has_capability(capFullCollatedData) || params_.collator_opts->force_full_collated_data;
   LOG(DEBUG) << "full_collated_data is " << full_collated_data_;
   shard_conf_ = std::make_unique<block::ShardConfig>(*config_);
@@ -1946,21 +1947,8 @@ bool Collator::store_shard_fees(Ref<block::McShardHash> descr) {
   return true;
 }
 
-/**
- * Imports new top shard blocks and updates the shard configuration.
- *
- * @returns True if the import was successful, false otherwise.
- */
-bool Collator::import_new_shard_top_blocks() {
-  if (shard_block_descr_.empty()) {
-    return true;
-  }
-  if (skip_topmsgdescr_) {
-    return true;
-  }
+bool Collator::select_shard_registrations(const std::set<BlockIdExt>& excluded) {
   auto lt_limit = config_->lt + config_->get_max_lt_growth();
-  std::sort(shard_block_descr_.begin(), shard_block_descr_.end(), cmp_shard_block_descr_ref);
-  int tb_act = 0;
   Ref<ShardTopBlockDescrQ> prev_bd;
   Ref<block::McShardHash> prev_descr;
   ShardIdFull prev_shard{ton::workchainInvalid, ~0ULL};
@@ -1968,6 +1956,9 @@ bool Collator::import_new_shard_top_blocks() {
   for (auto entry : shard_block_descr_) {
     auto sh_bd = Ref<ShardTopBlockDescrQ>(entry);
     FAIL_UNLESS(sh_bd.not_null());
+    if (excluded.count(sh_bd->block_id())) {
+      continue;
+    }
     int res_flags = 0;
     auto chk_res = sh_bd->prevalidate(mc_block_id_, mc_state_,
                                       ShardTopBlockDescrQ::fail_new | ShardTopBlockDescrQ::fail_too_new, res_flags);
@@ -2006,28 +1997,19 @@ bool Collator::import_new_shard_top_blocks() {
         FAIL_UNLESS(start_blks == start_blks2);
         prev_descr.write().set_reg_mc_seqno(new_block_seqno);
         descr.write().set_reg_mc_seqno(new_block_seqno);
-        auto end_lt = std::max(prev_descr->end_lt_, descr->end_lt_);
         auto ures = shard_conf_->update_shard_block_info2(prev_descr, descr, std::move(start_blks2));
         if (ures.is_error()) {
           LOG(DEBUG) << "cannot add new split top shard blocks " << sh_bd->block_id() << " and " << prev_bd->block_id()
                      << " to shard configuration: " << ures.move_as_error().to_string();
-          prev_descr.clear();
-          descr.clear();
         } else {
           LOG(DEBUG) << "updated top shard block information with " << sh_bd->block_id() << " and "
                      << prev_bd->block_id();
           FAIL_UNLESS(ures.move_as_ok());
-          store_shard_fees(std::move(prev_descr));
-          store_shard_fees(std::move(descr));
-          register_shard_block_creators(prev_bd->get_creator_list(prev_chain_len));
-          register_shard_block_creators(sh_bd->get_creator_list(chain_len));
-          used_shard_block_descr_.emplace_back(std::move(prev_bd));
-          used_shard_block_descr_.emplace_back(sh_bd);
-          tb_act += 2;
+          used_shard_block_descr_.push_back({prev_bd, prev_chain_len});
+          used_shard_block_descr_.push_back({sh_bd, chain_len});
           prev_bd.clear();
           prev_descr.clear();
           prev_shard = ShardIdFull{};
-          shards_max_end_lt_ = std::max(shards_max_end_lt_, end_lt);
         }
       } else if (shard == prev_shard) {
         LOG(DEBUG) << "skip postponing new top shard block " << sh_bd->block_id();
@@ -2046,7 +2028,6 @@ bool Collator::import_new_shard_top_blocks() {
       prev_shard = ShardIdFull{};
     }
     descr.write().set_reg_mc_seqno(new_block_seqno);
-    auto end_lt = descr->end_lt_;
     auto ures = shard_conf_->update_shard_block_info(descr, std::move(start_blks));
     if (ures.is_error()) {
       LOG(DEBUG) << "cannot add new top shard block " << sh_bd->block_id()
@@ -2054,18 +2035,62 @@ bool Collator::import_new_shard_top_blocks() {
       descr.clear();
       continue;
     }
-    store_shard_fees(std::move(descr));
-    register_shard_block_creators(sh_bd->get_creator_list(chain_len));
-    shards_max_end_lt_ = std::max(shards_max_end_lt_, end_lt);
     LOG(DEBUG) << "updated top shard block information with " << sh_bd->block_id();
     FAIL_UNLESS(ures.move_as_ok());
-    ++tb_act;
-    used_shard_block_descr_.emplace_back(sh_bd);
+    used_shard_block_descr_.push_back({sh_bd, chain_len});
   }
-  if (tb_act) {
+  return true;
+}
+
+/**
+ * Imports new top shard blocks and updates the shard configuration.
+ *
+ * @returns True if the import was successful, false otherwise.
+ */
+bool Collator::import_new_shard_top_blocks() {
+  if (shard_block_descr_.empty()) {
+    return true;
+  }
+  if (skip_topmsgdescr_) {
+    return true;
+  }
+  std::sort(shard_block_descr_.begin(), shard_block_descr_.end(), cmp_shard_block_descr_ref);
+  const auto initial_shards = shard_conf_->get_root_csr();
+  Ref<vm::Cell> epoch_blocks;
+  if (allow_early_import_) {
+    block::gen::McStateExtra::Record extra;
+    FAIL_UNLESS(tlb::unpack_cell(mc_state_extra_, extra));
+    epoch_blocks = extra.r1.shard_epoch_blocks;
+  }
+  std::set<BlockIdExt> excluded;
+  while (true) {
+    FAIL_UNLESS(select_shard_registrations(excluded));
+    if (!allow_early_import_) {
+      break;
+    }
+    auto missing = uncovered_shard_registrations(used_shard_block_descr_, *config_, epoch_blocks);
+    if (missing.empty()) {
+      break;
+    }
+    for (auto j : missing) {
+      excluded.insert(used_shard_block_descr_[j].descr->block_id());
+    }
+    // Retry with the remaining signed tips. In particular, a shorter signed
+    // prefix may still be registered when its successor lacks a dependency.
+    used_shard_block_descr_.clear();
+    shard_conf_ = std::make_unique<block::ShardConfig>(initial_shards->prefetch_ref(), shard_conf_->get_mc_hash());
+  }
+  for (const auto& [proof, count] : used_shard_block_descr_) {
+    auto tip = shard_conf_->get_shard_hash(proof->shard());
+    FAIL_UNLESS(tip.not_null() && tip->top_block_id() == proof->block_id());
+    shards_max_end_lt_ = std::max(shards_max_end_lt_, tip->end_lt_);
+    FAIL_UNLESS(store_shard_fees(std::move(tip)));
+    FAIL_UNLESS(register_shard_block_creators(proof->get_creator_list(count)));
+  }
+  if (!used_shard_block_descr_.empty()) {
     shard_conf_adjusted_ = true;
   }
-  if (tb_act && verbosity >= 0) {  // DEBUG
+  if (!used_shard_block_descr_.empty() && verbosity >= 0) {  // DEBUG
     FLOG(INFO) {
       sb << "updated shard block configuration to ";
       auto csr = shard_conf_->get_root_csr();
@@ -5338,10 +5363,20 @@ bool Collator::create_mc_state_extra() {
     };
   }
   // 4. check extension flags
-  if (state_extra.r1.flags & ~1) {
+  if (state_extra.r1.flags & ~3) {
     return fatal_error(PSTRING() << "previous McStateExtra has unknown extension flags set (" << state_extra.r1.flags
                                  << "), cannot handle these extensions");
   }
+  if (allow_early_import_ && !update_shard_cc) {
+    auto history = extend_shard_epoch(state_extra.r1.shard_epoch_blocks, used_shard_block_descr_);
+    if (history.is_error()) {
+      return fatal_error(history.move_as_error());
+    }
+    state_extra.r1.shard_epoch_blocks = history.move_as_ok();
+  } else {
+    state_extra.r1.shard_epoch_blocks.clear();
+  }
+  state_extra.r1.flags = (state_extra.r1.flags & ~2) | (state_extra.r1.shard_epoch_blocks.not_null() ? 2 : 0);
   // 5. update validator_info
   // (this algorithm should match one in MasterchainStateQ::get_next_validator_set()
   block::gen::ValidatorInfo::Record val_info;
@@ -6394,7 +6429,7 @@ bool Collator::create_block() {
  */
 Ref<vm::Cell> Collator::collate_shard_block_descr_set() {
   vm::Dictionary dict{96};
-  for (const auto& descr : used_shard_block_descr_) {
+  for (const auto& [descr, count] : used_shard_block_descr_) {
     auto shard = descr->shard();
     td::BitArray<96> key;
     key.bits().store_int(shard.workchain, 32);

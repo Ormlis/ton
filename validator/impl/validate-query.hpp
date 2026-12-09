@@ -36,6 +36,7 @@
 #include "block-parse.h"
 #include "fabric.h"
 #include "shard.hpp"
+#include "top-shard-descr.hpp"
 
 namespace ton {
 
@@ -209,6 +210,7 @@ class ValidateQuery : public td::actor::Actor {
   int global_version_{0};
   bool allow_same_timestamp_{false};
   bool store_dispatch_queue_balance_{false};
+  bool allow_early_import_{false};
   ton::BlockSeqno vert_seqno_{~0U};
   bool ihr_enabled_{false};
   bool create_stats_enabled_{false};
@@ -231,6 +233,7 @@ class ValidateQuery : public td::actor::Actor {
   td::RefInt256 masterchain_create_fee_, basechain_create_fee_;
 
   std::vector<block::McShardDescr> neighbors_;
+  std::map<ShardIdFull, BlockIdExt> neighbor_refs_;
   std::map<BlockSeqno, Ref<MasterchainStateQ>> aux_mc_states_;
 
   block::ShardState ps_, ns_;
@@ -370,6 +373,7 @@ class ValidateQuery : public td::actor::Actor {
 
   bool check_one_shard(const block::McShardHash& info, const block::McShardHash* sibling,
                        const block::WorkchainInfo* wc_info, const block::CatchainValidatorsConfig& ccvc, bool& is_new);
+  ShardRegistrations registered_shard_blocks_;
   bool check_shard_layout();
   bool register_shard_block_creators(std::vector<td::Bits256> creator_list);
   bool check_cur_validator_set();

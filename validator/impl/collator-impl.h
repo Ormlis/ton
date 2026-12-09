@@ -172,11 +172,12 @@ class Collator final : public td::actor::Actor {
   bool short_dequeue_records_{false};
   bool allow_same_timestamp_{false};
   bool store_dispatch_queue_balance_{false};
+  bool allow_early_import_{false};
   td::uint64 overload_history_{0}, underload_history_{0};
   td::uint64 block_size_estimate_{};
   Ref<block::WorkchainInfo> wc_info_;
   std::vector<Ref<ShardTopBlockDescription>> shard_block_descr_;
-  std::vector<Ref<ShardTopBlockDescrQ>> used_shard_block_descr_;
+  ShardRegistrations used_shard_block_descr_;
   std::unique_ptr<vm::Dictionary> shard_libraries_;
   Ref<vm::Cell> mc_state_extra_;
   std::unique_ptr<vm::AugmentedDictionary> old_account_dict;
@@ -306,6 +307,7 @@ class Collator final : public td::actor::Actor {
                         const block::CurrencyCollection& created);
   bool store_shard_fees(Ref<block::McShardHash> descr);
   bool import_new_shard_top_blocks();
+  bool select_shard_registrations(const std::set<BlockIdExt>& excluded);
   bool register_shard_block_creators(std::vector<td::Bits256> creator_list);
   bool init_block_limits();
   bool compute_minted_amount(block::CurrencyCollection& to_mint);

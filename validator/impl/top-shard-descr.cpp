@@ -16,8 +16,11 @@
 
     Copyright 2017-2020 Telegram Systems LLP
 */
+#include <algorithm>
+
 #include "block/block-auto.h"
 #include "block/block-parse.h"
+#include "block/neighbor-refs.h"
 #include "block/signature-set.h"
 #include "block/validator-set.h"
 #include "common/errorcode.h"
@@ -124,6 +127,18 @@ td::Status ShardTopBlockDescrQ::unpack_one_proof(BlockIdExt& cur_id, Ref<vm::Cel
     }
   }
   chain_mc_blk_ids_.push_back(mc_blkid);
+  if (info.neighbor_refs.not_null()) {
+    block::NeighborRefs refs;
+    if (!block::unpack_neighbor_refs(info.neighbor_refs, refs)) {
+      return td::Status::Error("invalid neighbor references in shard top proof for "s + cur_id.to_str());
+    }
+    dependencies_.resize(chain_blk_ids_.size() + 1);
+    auto& deps = dependencies_.back();
+    deps.reserve(refs.size());
+    for (const auto& [_, id] : refs) {
+      deps.push_back(id);
+    }
+  }
   chain_blk_ids_.push_back(cur_id);
   chain_fees_.emplace_back(std::move(flow.fees_collected), std::move(flow.created));
   creators_.push_back(extra.created_by);
@@ -372,6 +387,13 @@ td::Result<int> ShardTopBlockDescrQ::validate_internal(BlockIdExt last_mc_block_
     res = (int)clen;
     CHECK(clen > 0 && clen <= 8);
     CHECK(clen <= size());
+    if (!dependencies_.empty() && state->get_global_version() < 20) {
+      for (unsigned i = 0; i < clen; ++i) {
+        if (!dependencies(i).empty()) {
+          return td::Status::Error("shard block contains neighbor references before activation");
+        }
+      }
+    }
     if (clen < size()) {
       if (chain_blk_ids_[clen] != oldl->blk_) {
         res_flags |= ResFlags::invalid;
@@ -534,6 +556,110 @@ std::vector<td::Bits256> ShardTopBlockDescrQ::get_creator_list(int count) const 
     res.push_back(creators_.at(i));
   }
   return res;
+}
+
+namespace {
+
+td::BitArray<128> shard_epoch_key(const BlockId& id) {
+  td::BitArray<128> key;
+  key.bits().store_int(id.workchain, 32);
+  (key.bits() + 32).store_uint(id.shard, 64);
+  (key.bits() + 96).store_uint(id.seqno, 32);
+  return key;
+}
+
+bool epoch_contains(vm::Dictionary& epoch, const BlockIdExt& id) {
+  auto entry = epoch.lookup(shard_epoch_key(id.id));
+  return entry.not_null() && entry->size_ext() == 512 && entry->data_bits().equals(id.root_hash.bits(), 256) &&
+         (entry->data_bits() + 256).equals(id.file_hash.bits(), 256);
+}
+
+}  // namespace
+
+std::vector<size_t> uncovered_shard_registrations(const ShardRegistrations& updates, const block::ShardConfig& previous,
+                                                  Ref<vm::Cell> epoch_blocks) {
+  if (std::none_of(updates.begin(), updates.end(),
+                   [](const auto& update) { return update.descr->has_dependencies(); })) {
+    return {};
+  }
+  struct Node {
+    td::Span<BlockIdExt> dependencies;
+    std::vector<size_t> dependents;
+    bool excluded{false};
+  };
+  std::vector<Node> blocks;
+  std::vector<size_t> tips;
+  std::map<BlockIdExt, size_t> providers;
+  std::map<ShardIdFull, size_t> split_children;
+  for (const auto& [descr, count] : updates) {
+    const size_t tip = blocks.size();
+    tips.push_back(tip);
+    for (int i = 0; i < count; ++i) {
+      size_t index = blocks.size();
+      providers.emplace(descr->get_chain_blocks()[i], index);
+      blocks.push_back({descr->dependencies(i), {}});
+      if (i) {
+        blocks.back().dependents.push_back(index - 1);  // Proof links run from newest to oldest.
+      }
+    }
+    auto parents = descr->get_prev_at(count);
+    if (parents.size() == 1 && shard_is_parent(parents[0].shard_full(), descr->shard())) {
+      auto [it, first] = split_children.emplace(parents[0].shard_full(), tip);
+      if (!first) {
+        blocks[it->second].dependents.push_back(tip);
+        blocks[tip].dependents.push_back(it->second);
+      }
+    }
+  }
+
+  vm::Dictionary epoch(std::move(epoch_blocks), 128);
+  std::vector<size_t> missing;
+  auto exclude = [&](size_t i) {
+    if (!blocks[i].excluded) {
+      blocks[i].excluded = true;
+      missing.push_back(i);
+    }
+  };
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    for (const auto& dep : blocks[i].dependencies) {
+      auto provider = providers.find(dep);
+      if (provider != providers.end()) {
+        blocks[provider->second].dependents.push_back(i);
+      } else if (!previous.contains(dep) && !epoch_contains(epoch, dep)) {
+        exclude(i);
+      }
+    }
+  }
+  for (size_t i = 0; i < missing.size(); ++i) {
+    for (auto dependent : blocks[missing[i]].dependents) {
+      exclude(dependent);
+    }
+  }
+  std::vector<size_t> rejected;
+  for (size_t j = 0; j < tips.size(); ++j) {
+    if (blocks[tips[j]].excluded) {
+      rejected.push_back(j);
+    }
+  }
+  return rejected;
+}
+
+td::Result<Ref<vm::Cell>> extend_shard_epoch(Ref<vm::Cell> previous, const ShardRegistrations& updates) {
+  vm::Dictionary epoch(std::move(previous), 128);
+  for (const auto& [descr, count] : updates) {
+    if (descr->shard().workchain != basechainId || !descr->shard().is_split()) {
+      continue;
+    }
+    for (int i = 0; i < count; ++i) {
+      const auto& id = descr->get_chain_blocks()[i];
+      vm::CellBuilder value;
+      if (!(value.store_bits_bool(id.root_hash) && value.store_bits_bool(id.file_hash) &&
+            epoch.set_builder(shard_epoch_key(id.id), value, vm::Dictionary::SetMode::Add))) {
+        return td::Status::Error("duplicate shard block in epoch history: "s + id.to_str());
+      }
+    }
+  }
+  return std::move(epoch).extract_root_cell();
 }
 
 void ValidateShardTopBlockDescr::finish_query() {
