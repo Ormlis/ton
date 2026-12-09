@@ -20,6 +20,7 @@
 
 #include "auto/tl/lite_api.h"
 #include "auto/tl/ton_api_json.h"
+#include "block/neighbor-refs.h"
 #include "common/delay.h"
 #include "common/stats.h"
 #include "db/fileref.hpp"
@@ -33,6 +34,7 @@
 #include "td/actor/coro_utils.h"
 #include "td/utils/JsonBuilder.h"
 #include "td/utils/Random.h"
+#include "td/utils/algorithm.h"
 #include "td/utils/buffer.h"
 #include "td/utils/filesystem.h"
 #include "td/utils/port/path.h"
@@ -218,6 +220,16 @@ void ValidatorManagerImpl::got_next_masterchain_block(ReceivedBlock block, td::P
   run_apply_block_query(block.id, pp.move_as_ok(), block.id, actor_id(this), td::Timestamp::in(10.0), std::move(P));
 }
 
+static bool supports_early_import(ShardIdFull shard, int global_version) {
+  return global_version >= 20 && shard.workchain == basechainId && shard.is_split();
+}
+
+static constexpr BlockSeqno max_shard_proof_chain = 8;  // TopBlockDescr.len
+
+static BlockSeqno oldest_shard_description_seqno(ShardIdFull shard, BlockSeqno latest, int global_version) {
+  return supports_early_import(shard, global_version) ? latest - std::min(latest, max_shard_proof_chain - 1) : latest;
+}
+
 td::Status ValidatorManagerImpl::check_need_generate_shard_block_description(BlockIdExt block_id,
                                                                              CatchainSeqno cc_seqno) {
   if (!last_masterchain_block_handle_ || !started_) {
@@ -227,8 +239,13 @@ td::Status ValidatorManagerImpl::check_need_generate_shard_block_description(Blo
     return td::Status::Error(ErrorCode::notready, "out of sync");
   }
   auto it = shard_blocks_.find(ShardTopBlockDescriptionId{block_id.shard_full(), cc_seqno});
-  if (it != shard_blocks_.end() && block_id.id.seqno <= it->second.latest_desc->block_id().id.seqno) {
-    return td::Status::Error("duplicate shard block description (1)");
+  if (it != shard_blocks_.end()) {
+    const auto &descriptions = it->second;
+    auto oldest = oldest_shard_description_seqno(block_id.shard_full(), descriptions.rbegin()->first,
+                                                 last_masterchain_state_->get_global_version());
+    if (block_id.seqno() < oldest || descriptions.contains(block_id.seqno())) {
+      return td::Status::Error("duplicate shard block description (1)");
+    }
   }
   if (active_shard_block_desc_generation_.contains(block_id)) {
     return td::Status::Error("duplicate shard block description (2)");
@@ -265,11 +282,14 @@ td::actor::Task<> ValidatorManagerImpl::generate_shard_block_description(BlockId
   if (!desc->may_be_valid(last_masterchain_block_handle_, last_masterchain_state_)) {
     co_return td::Status::Error("outdated shard block desc");
   }
-  auto it = shard_blocks_.find(ShardTopBlockDescriptionId{desc->shard(), desc->catchain_seqno()});
-  if (it != shard_blocks_.end() && desc->block_id().id.seqno <= it->second.latest_desc->block_id().id.seqno) {
+  auto &descriptions = shard_blocks_[{desc->shard(), desc->catchain_seqno()}];
+  auto seqno = desc->block_id().seqno();
+  auto latest = descriptions.empty() ? seqno : std::max(seqno, descriptions.rbegin()->first);
+  auto oldest = oldest_shard_description_seqno(desc->shard(), latest, last_masterchain_state_->get_global_version());
+  if (seqno < oldest || !descriptions.emplace(seqno, std::move(desc)).second) {
     co_return td::Status::Error("duplicate shard block description");
   }
-  shard_blocks_[ShardTopBlockDescriptionId{desc->block_id().shard_full(), desc->catchain_seqno()}].latest_desc = desc;
+  descriptions.erase(descriptions.begin(), descriptions.lower_bound(oldest));
   co_return {};
 }
 
@@ -515,7 +535,9 @@ td::actor::Task<> ValidatorManagerImpl::got_block_finality(BlockIdExt block_id, 
     co_return {};
   }
   bool need_shard_block_description =
-      !block_id.is_masterchain() && sig_set->is_final() && is_validator() &&
+      !block_id.is_masterchain() && sig_set->is_final() &&
+      (is_validator() ||
+       (is_collator() && supports_early_import(block_id.shard_full(), last_masterchain_state_->get_global_version()))) &&
       check_need_generate_shard_block_description(block_id, sig_set->get_catchain_seqno()).is_ok();
   bool process_nonfinal = sig_set->is_final() && !block_id.is_masterchain() && opts_->nonfinal_ls_queries_enabled() &&
                           shard_client_handle_ &&
@@ -1106,14 +1128,85 @@ void ValidatorManagerImpl::get_external_messages(ShardIdFull shard, std::unique_
   td::actor::send_closure(ext_message_pool_, &ExtMessagePool::install_collator_queue, shard, std::move(callback));
 }
 
+static bool stable_queue_shard(const Ref<block::McShardHash> &tip) {
+  return tip.not_null() && !tip->before_split() && !tip->before_merge() && tip->is_fsm_none();
+}
+
+Ref<ShardState> ValidatorManagerImpl::get_ready_block_state(const BlockIdExt &id) const {
+  auto cached = block_state_cache_.find(id);
+  if (cached != block_state_cache_.end()) {
+    return cached->second.state_;
+  }
+  auto pending = wait_state_.find(id);
+  return pending == wait_state_.end() ? Ref<ShardState>{} : pending->second.preliminary_result_;
+}
+
+void ValidatorManagerImpl::get_collation_masterchain_state(ShardIdFull destination,
+                                                           td::Promise<CollationMasterchainState> promise) {
+  if (last_masterchain_state_.is_null()) {
+    promise.set_error(td::Status::Error(ErrorCode::notready, "not started"));
+    return;
+  }
+  CollationMasterchainState result{last_masterchain_state_, {}};
+  auto config = Ref<MasterchainStateQ>(result.state)->get_config();
+  if (!destination.is_valid_ext() || !supports_early_import(destination, config->get_global_version()) ||
+      !config->has_capability(capFullCollatedData)) {
+    promise.set_value(std::move(result));
+    return;
+  }
+  auto &topology = neighbor_topologies_.get(destination);
+  if (topology.masterchain != last_masterchain_block_id_) {
+    topology = {};
+    topology.masterchain = last_masterchain_block_id_;
+    auto dst_tip = config->get_shard_hash(destination);
+    if (stable_queue_shard(dst_tip)) {
+      for (const auto &id : config->get_proper_neighbor_shard_hash_ids(destination)) {
+        if (id.workchain != basechainId || !id.seqno || !need_monitor(id.shard_full())) {
+          continue;
+        }
+        auto tip = config->get_shard_hash(id.shard_full());
+        if (!stable_queue_shard(tip)) {
+          continue;
+        }
+        topology.sources.emplace_back(id, tip->next_catchain_seqno_);
+        if (topology.sources.size() == block::max_neighbor_refs) {
+          break;
+        }
+      }
+    }
+  }
+  for (const auto &[anchor, session] : topology.sources) {
+    auto local = shard_blocks_.find({anchor.shard_full(), session});
+    if (local == shard_blocks_.end()) {
+      continue;
+    }
+    for (const auto &[seqno, desc] : td::reversed(local->second)) {
+      if (seqno <= anchor.seqno) {
+        break;
+      }
+      if (seqno - anchor.seqno > max_shard_proof_chain) {
+        continue;
+      }
+      auto state = get_ready_block_state(desc->block_id());
+      if (state.is_null()) {
+        continue;
+      }
+      if (auto proof = desc->get_queue_proof(*state); proof.not_null()) {
+        result.neighbors.push_back({desc, std::move(proof)});
+        break;
+      }
+    }
+  }
+  promise.set_value(std::move(result));
+}
+
 void ValidatorManagerImpl::get_shard_blocks_for_collator(
     BlockIdExt masterchain_block_id, td::Promise<std::vector<td::Ref<ShardTopBlockDescription>>> promise) {
   std::vector<td::Ref<ShardTopBlockDescription>> v;
-  for (auto &b : shard_blocks_) {
-    if (b.second.latest_desc.is_null()) {
-      continue;
+  for (const auto &[id, descriptions] : shard_blocks_) {
+    for (const auto &[seqno, desc] : td::reversed(descriptions)) {
+      v.push_back(desc);
     }
-    v.push_back(b.second.latest_desc);
   }
   promise.set_value(std::move(v));
 }
@@ -2324,8 +2417,8 @@ void ValidatorManagerImpl::init_global_balance_calculator() {
 
 void ValidatorManagerImpl::update_shard_blocks() {
   for (auto it = shard_blocks_.begin(); it != shard_blocks_.end();) {
-    auto &B = it->second;
-    if (!B.latest_desc->may_be_valid(last_masterchain_block_handle_, last_masterchain_state_)) {
+    const auto &latest = it->second.rbegin()->second;
+    if (!latest->may_be_valid(last_masterchain_block_handle_, last_masterchain_state_)) {
       it = shard_blocks_.erase(it);
       continue;
     }
@@ -3076,6 +3169,7 @@ void ValidatorManagerImpl::update_options(td::Ref<ValidatorManagerOptions> opts)
   }
   td::actor::send_closure(ext_message_pool_, &ExtMessagePool::update_options, opts);
   opts_ = std::move(opts);
+  neighbor_topologies_.clear();
 }
 
 void ValidatorManagerImpl::add_collator(adnl::AdnlNodeIdShort id) {

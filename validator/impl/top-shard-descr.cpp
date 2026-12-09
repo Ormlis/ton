@@ -29,6 +29,7 @@
 #include "vm/boc.h"
 #include "vm/cells.h"
 #include "vm/cells/MerkleProof.h"
+#include "vm/excno.hpp"
 
 #include "shard.hpp"
 #include "top-shard-descr.hpp"
@@ -545,6 +546,18 @@ Ref<block::McShardHash> ShardTopBlockDescrQ::get_prev_descr(int pos, int sum_cnt
     }
   }
   return res;
+}
+
+Ref<OutMsgQueueProof> ShardTopBlockDescrQ::get_queue_proof(const ShardState& state) const {
+  if (!is_valid() || state.get_block_id() != block_id_) {
+    return {};
+  }
+  const auto& proof = proof_roots_.front();
+  auto state_hash = TRY_VM(unpack_block_state_proof(block_id_, proof));
+  if (state_hash.is_error() || state_hash.ok() != state.root_hash()) {
+    return {};
+  }
+  return td::make_ref<OutMsgQueueProof>(block_id_, state.root_cell(), proof, true);
 }
 
 std::vector<td::Bits256> ShardTopBlockDescrQ::get_creator_list(int count) const {

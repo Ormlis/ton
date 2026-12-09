@@ -640,8 +640,7 @@ bool Collator::preprocess_prev_mc_state() {
  *
  * @param res The retrieved masterchain state.
  */
-void Collator::after_get_mc_state(td::Result<std::pair<Ref<MasterchainState>, BlockIdExt>> res,
-                                  td::PerfLogAction token) {
+void Collator::after_get_mc_state(td::Result<CollationMasterchainState> res, td::PerfLogAction token) {
   LOG(WARNING) << "in Collator::after_get_mc_state()";
   --pending;
   token.finish(res);
@@ -649,13 +648,15 @@ void Collator::after_get_mc_state(td::Result<std::pair<Ref<MasterchainState>, Bl
     fatal_error(res.move_as_error());
     return;
   }
-  auto state_blk = res.move_as_ok();
-  mc_state_ = Ref<MasterchainStateQ>(std::move(state_blk.first));
-  mc_block_id_ = state_blk.second;
+  auto snapshot = res.move_as_ok();
+  mc_state_ = Ref<MasterchainStateQ>(std::move(snapshot.state));
+  FAIL_UNLESS_VOID(mc_state_.not_null());
+  mc_block_id_ = mc_state_->get_block_id();
   prev_mc_block_seqno = mc_block_id_.seqno();
   if (!preprocess_prev_mc_state()) {
     return;
   }
+  ready_neighbors_ = std::move(snapshot.neighbors);
   if (mc_block_id_.seqno()) {
     // load most recent masterchain block itself
     // NB. it is needed only for creating a correct ExtBlkRef reference to it, which requires start_lt and end_lt
@@ -737,9 +738,12 @@ void Collator::request_top_masterchain_state(BlockIdExt prev_mc_ref) {
           if (res.is_error()) {
             td::actor::send_closure_later(std::move(self), &Collator::after_get_mc_state, res.move_as_error(),
                                           std::move(token));
+          } else if (res.ok()->get_block_id() != block_id) {
+            td::actor::send_closure_later(std::move(self), &Collator::after_get_mc_state,
+                                          td::Status::Error("incorrect hardfork masterchain state"), std::move(token));
           } else {
             td::actor::send_closure_later(std::move(self), &Collator::after_get_mc_state,
-                                          std::make_pair(Ref<MasterchainState>(res.move_as_ok()), block_id),
+                                          CollationMasterchainState{Ref<MasterchainState>(res.move_as_ok()), {}},
                                           std::move(token));
           }
         });
@@ -752,7 +756,8 @@ void Collator::request_top_masterchain_state(BlockIdExt prev_mc_ref) {
   }
   td::actor::send_closure_later(
       manager, &ValidatorManager::wait_block_state_short, min_block_id, priority(), timeout_, false,
-      [self = get_self(), manager = manager, token = std::move(token)](td::Result<Ref<ShardState>> res) mutable {
+      [self = get_self(), manager = manager, shard = shard_,
+       token = std::move(token)](td::Result<Ref<ShardState>> res) mutable {
         if (res.is_error()) {
           td::actor::send_closure_later(std::move(self), &Collator::after_get_mc_state, res.move_as_error(),
                                         std::move(token));
@@ -762,9 +767,9 @@ void Collator::request_top_masterchain_state(BlockIdExt prev_mc_ref) {
         td::Ref<MasterchainState> ref_state{res.move_as_ok()};
 
         td::actor::send_closure_later(
-            manager, &ValidatorManager::get_top_masterchain_state,
+            manager, &ValidatorManager::get_collation_masterchain_state, shard,
             [self, token = std::move(token),
-             ref_state = std::move(ref_state)](td::Result<Ref<MasterchainState>> res) mutable {
+             ref_state = std::move(ref_state)](td::Result<CollationMasterchainState> res) mutable {
               LOG(DEBUG) << "got answer to get_top_masterchain_state_block";
               if (res.is_error()) {
                 td::actor::send_closure_later(std::move(self), &Collator::after_get_mc_state, res.move_as_error(),
@@ -773,11 +778,11 @@ void Collator::request_top_masterchain_state(BlockIdExt prev_mc_ref) {
               }
 
               auto top_state = res.move_as_ok();
-              if (ref_state->get_seqno() > top_state->get_seqno()) {
-                top_state = ref_state;
+              if (ref_state->get_seqno() > top_state.state->get_seqno()) {
+                top_state = {std::move(ref_state), {}};
               }
               td::actor::send_closure_later(std::move(self), &Collator::after_get_mc_state,
-                                            std::pair{top_state, top_state->get_block_id()}, std::move(token));
+                                            std::move(top_state), std::move(token));
             });
       });
 }

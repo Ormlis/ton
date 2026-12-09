@@ -252,6 +252,7 @@ class ValidatorManagerImpl : public ValidatorManager {
     td::Timestamp ttl_;
   };
   std::map<BlockIdExt, CachedBlockState> block_state_cache_;
+  td::Ref<ShardState> get_ready_block_state(const BlockIdExt &id) const;
 
   struct WaitBlockHandle {
     std::vector<td::Promise<BlockHandle>> waiting_;
@@ -284,11 +285,15 @@ class ValidatorManagerImpl : public ValidatorManager {
     }
   };
   // DATA FOR COLLATOR
-  struct ShardTopBlock {
-    td::Ref<ShardTopBlockDescription> latest_desc;
-  };
-  std::map<ShardTopBlockDescriptionId, ShardTopBlock> shard_blocks_;
+  using ShardTopBlocks = std::map<BlockSeqno, td::Ref<ShardTopBlockDescription>>;
+  std::map<ShardTopBlockDescriptionId, ShardTopBlocks> shard_blocks_;
   std::set<BlockIdExt> active_shard_block_desc_generation_;
+
+  struct NeighborTopology {
+    BlockIdExt masterchain;
+    std::vector<std::pair<BlockId, CatchainSeqno>> sources;
+  };
+  td::LRUCache<ShardIdFull, NeighborTopology> neighbor_topologies_{128};
 
   td::LRUCache<BlockIdExt, td::BufferSlice> cached_block_data_{/* max_size = */ 256};
   td::LRUCache<BlockIdExt, PendingBlockFinality> pending_block_finality_{/* max_size = */ 256};
@@ -488,6 +493,7 @@ class ValidatorManagerImpl : public ValidatorManager {
   void wait_block_message_queue_short(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
                                       td::Promise<td::Ref<MessageQueue>> promise) override;
   void get_external_messages(ShardIdFull shard, std::unique_ptr<ExtMsgCallback> callback) override;
+  void get_collation_masterchain_state(ShardIdFull destination, td::Promise<CollationMasterchainState> promise) override;
   void get_shard_blocks_for_collator(BlockIdExt masterchain_block_id,
                                      td::Promise<std::vector<td::Ref<ShardTopBlockDescription>>> promise) override;
   void complete_external_messages(std::vector<ExtMessage::Hash> to_delete) override;

@@ -77,6 +77,7 @@ class ShardTopBlockDescrQ final : public ShardTopBlockDescrQBase {
   const std::vector<BlockIdExt>& get_chain_blocks() const override {
     return chain_blk_ids_;
   }
+  Ref<OutMsgQueueProof> get_queue_proof(const ShardState& state) const override;
   bool has_dependencies() const {
     return !dependencies_.empty();
   }

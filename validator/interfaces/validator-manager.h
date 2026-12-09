@@ -309,6 +309,16 @@ struct ExtMsgCallback {
 
 using ValidateCandidateResult = td::Variant<CandidateAccept, CandidateReject>;
 
+struct ReadyNeighborQueue {
+  td::Ref<ShardTopBlockDescription> certificate;
+  td::Ref<OutMsgQueueProof> proof;
+};
+
+struct CollationMasterchainState {
+  td::Ref<MasterchainState> state;
+  std::vector<ReadyNeighborQueue> neighbors;
+};
+
 class ValidatorManager : public ValidatorManagerInterface {
  public:
   virtual void init_last_masterchain_state(td::Ref<MasterchainState> state) {
@@ -366,6 +376,11 @@ class ValidatorManager : public ValidatorManagerInterface {
   virtual void wait_block_message_queue_short(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
                                               td::Promise<td::Ref<MessageQueue>> promise) = 0;
   virtual void get_external_messages(ShardIdFull shard, std::unique_ptr<ExtMsgCallback> callback) = 0;
+  virtual void get_collation_masterchain_state(ShardIdFull destination,
+                                               td::Promise<CollationMasterchainState> promise) {
+    get_top_masterchain_state(
+        promise.wrap([](td::Ref<MasterchainState> state) { return CollationMasterchainState{std::move(state), {}}; }));
+  }
   virtual void get_shard_blocks_for_collator(BlockIdExt masterchain_block_id,
                                              td::Promise<std::vector<td::Ref<ShardTopBlockDescription>>> promise) = 0;
   virtual void complete_external_messages(std::vector<ExtMessage::Hash> to_delete) {
