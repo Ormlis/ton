@@ -272,7 +272,12 @@ dispatch_queue_aug$10 min_created_lt:uint64 total_balance:CurrencyCollection = D
 // key - sender address
 _ (HashmapAugE 256 AccountDispatchQueue DispatchQueueAugData) = DispatchQueue;
 
+// key is [ dst_shard:uint64 src_wc:int32 src_shard:uint64 src_end_lt:uint64 ]
+_ (Hashmap 224 ProcessedUpto) = DirectProcessedInfo;
+
 out_msg_queue_extra#0 dispatch_queue:DispatchQueue out_queue_size:(Maybe uint48) = OutMsgQueueExtra;
+out_msg_queue_extra_direct#1 ^[ dispatch_queue:DispatchQueue out_queue_size:(Maybe uint48)
+  direct_proc_info:^DirectProcessedInfo ] = OutMsgQueueExtra;
 
 _ out_queue:OutMsgQueue proc_info:ProcessedInfo
   extra:(Maybe OutMsgQueueExtra) = OutMsgQueueInfo;

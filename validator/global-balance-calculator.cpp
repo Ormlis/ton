@@ -220,8 +220,9 @@ td::actor::Task<std::shared_ptr<ParsedShardState>> ParsedShardState::fetch(
                 state_msg_queue.get_wrapped_dict_root()->get_hash());
 
     if (qinfo.extra.write().fetch_long(1) != 0) {
-      block::gen::OutMsgQueueExtra::Record queue_extra;
-      CO_TRY_BOOL(tlb::csr_unpack(qinfo.extra, queue_extra));
+      block::OutMsgQueueExtra queue_extra;
+      CO_TRY_BOOL(block::unpack_queue_extra(qinfo.extra.write(), queue_extra) && qinfo.extra->empty_ext());
+      result->direct_proc_info = std::move(queue_extra.direct_proc_info);
       vm::AugmentedDictionary dispatch_queue{queue_extra.dispatch_queue, 256, block::tlb::aug_DispatchQueue};
       block::tlb::DispatchQueueAugData::Record aug_data;
       CO_TRY_BOOL(tlb::csr_unpack_safe(dispatch_queue.get_root_extra(), aug_data));
@@ -460,8 +461,8 @@ td::actor::Task<GlobalInfo> compute_global_balance_from_states(
     };
     std::vector<std::unique_ptr<block::MsgProcessedUptoCollection>> processed_upto;
     for (auto& state : all_states) {
-      processed_upto.push_back(
-          block::MsgProcessedUptoCollection::unpack(state->block_id.shard_full(), state->proc_info));
+      processed_upto.push_back(block::MsgProcessedUptoCollection::unpack(state->block_id.shard_full(), state->proc_info,
+                                                                         state->direct_proc_info));
       CO_TRY_BOOL(processed_upto.back());
       for (auto& proc : processed_upto.back()->list) {
         auto aux_state = co_await get_aux_mc_state(std::min(proc.mc_seqno, mc_state->get_seqno()));

@@ -3450,8 +3450,8 @@ void LiteQuery::finish_getBlockOutMsgQueueSize() {
     fatal_error("no out_msg_queue_size in shard state");
     return;
   }
-  block::gen::OutMsgQueueExtra::Record out_msg_queue_extra;
-  if (!tlb::unpack(extra_slice, out_msg_queue_extra)) {
+  block::OutMsgQueueExtra out_msg_queue_extra;
+  if (!block::unpack_queue_extra(extra_slice, out_msg_queue_extra)) {
     fatal_error("cannot unpack OutMsgQueueExtra");
     return;
   }
@@ -3514,14 +3514,14 @@ void LiteQuery::finish_getDispatchQueueInfo(StdSmcAddress after_addr, int max_ac
 
   block::gen::ShardStateUnsplit::Record sstate;
   block::gen::OutMsgQueueInfo::Record out_msg_queue_info;
-  block::gen::OutMsgQueueExtra::Record out_msg_queue_extra;
+  block::OutMsgQueueExtra out_msg_queue_extra;
   if (!tlb::unpack_cell(state_root, sstate) || !tlb::unpack_cell(sstate.out_msg_queue_info, out_msg_queue_info)) {
     fatal_error("cannot unpack shard state");
     return;
   }
   vm::CellSlice& extra_slice = out_msg_queue_info.extra.write();
   if (extra_slice.fetch_long(1)) {
-    if (!tlb::unpack(extra_slice, out_msg_queue_extra)) {
+    if (!block::unpack_queue_extra(extra_slice, out_msg_queue_extra)) {
       fatal_error("cannot unpack OutMsgQueueExtra");
       return;
     }
@@ -3621,14 +3621,14 @@ void LiteQuery::finish_getDispatchQueueMessages(StdSmcAddress addr, LogicalTime 
 
   block::gen::ShardStateUnsplit::Record sstate;
   block::gen::OutMsgQueueInfo::Record out_msg_queue_info;
-  block::gen::OutMsgQueueExtra::Record out_msg_queue_extra;
+  block::OutMsgQueueExtra out_msg_queue_extra;
   if (!tlb::unpack_cell(state_root, sstate) || !tlb::unpack_cell(sstate.out_msg_queue_info, out_msg_queue_info)) {
     fatal_error("cannot unpack shard state");
     return;
   }
   vm::CellSlice& extra_slice = out_msg_queue_info.extra.write();
   if (extra_slice.fetch_long(1)) {
-    if (!tlb::unpack(extra_slice, out_msg_queue_extra)) {
+    if (!block::unpack_queue_extra(extra_slice, out_msg_queue_extra)) {
       fatal_error("cannot unpack OutMsgQueueExtra");
       return;
     }

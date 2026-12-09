@@ -1727,7 +1727,7 @@ bool ValidateQuery::unpack_next_state() {
   LOG(DEBUG) << "unpacking new state";
   REJECT_UNLESS(state_root_.not_null());
   auto res = ns_.unpack_state_ext(id_, state_root_, global_id_, mc_seqno_, before_split_, false,
-                                  [](ton::BlockSeqno mc_seqno) { return true; });
+                                  [](ton::BlockSeqno mc_seqno) { return true; }, /*direct_limit=*/0);
   if (res.is_error()) {
     return reject_query("cannot unpack new state", std::move(res));
   }
@@ -1866,7 +1866,7 @@ void ValidateQuery::got_neighbor_out_queue(int i, td::Result<Ref<MessageQueue>> 
         qinfo.proc_info->print_rec(sb);
       };
     }
-    descr.processed_upto = block::MsgProcessedUptoCollection::unpack(descr.shard(), qinfo.proc_info);
+    descr.processed_upto = block::MsgProcessedUptoCollection::unpack(descr.shard(), qinfo);
     if (!descr.processed_upto) {
       fatal_error("cannot unpack ProcessedUpto in neighbor output queue info for neighbor "s + descr.blk_.to_str());
       return;

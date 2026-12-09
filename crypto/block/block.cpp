@@ -29,6 +29,7 @@
 #include "td/utils/tl_storers.h"
 #include "ton/ton-io.hpp"
 #include "ton/ton-shard.h"
+#include "ton/ton-types.h"
 #include "vm/fmt.hpp"
 
 namespace block {
@@ -347,38 +348,216 @@ bool ShardId::deserialize(vm::CellSlice& cs) {
   return false;
 }
 
+bool unpack_queue_extra(vm::CellSlice& cs, OutMsgQueueExtra& extra) {
+  const auto& type = gen::t_OutMsgQueueExtra;
+  gen::OutMsgQueueExtra::Record_out_msg_queue_extra_direct record;
+  if (type.get_tag(cs) == gen::OutMsgQueueExtra::out_msg_queue_extra) {
+    if (!type.unpack_out_msg_queue_extra(cs, record.r1.dispatch_queue, record.r1.out_queue_size)) {
+      return false;
+    }
+  } else if (!type.unpack(cs, record)) {
+    return false;
+  }
+  extra = std::move(record.r1);
+  return true;
+}
+
+bool unpack_direct_proc_info(Ref<vm::CellSlice> maybe_extra, Ref<vm::Cell>& root) {
+  root.clear();
+  if (!maybe_extra.write().fetch_long(1)) {
+    return true;
+  }
+  OutMsgQueueExtra extra;
+  if (!unpack_queue_extra(maybe_extra.write(), extra)) {
+    return false;
+  }
+  root = std::move(extra.direct_proc_info);
+  return true;
+}
+
+bool MsgProcessedBoundary::unpack(vm::CellSlice& cs) {
+  return cs.fetch_uint_to(64, last_inmsg_lt) && cs.fetch_bits_to(last_inmsg_hash) && cs.empty_ext();
+}
+
+bool MsgProcessedBoundary::pack(vm::CellBuilder& cb) const {
+  return gen::t_ProcessedUpto.pack_processed_upto(cb, last_inmsg_lt, last_inmsg_hash);
+}
+
+static bool matches_queue(const DirectProcessedInfo::Key& key, ton::ShardId destination, ton::ShardIdFull source) {
+  return std::get<0>(key) == destination && std::get<1>(key) == source;
+}
+
+void DirectProcessedInfo::observe(ton::ShardId destination, ton::ShardIdFull source, ton::LogicalTime end_lt,
+                                  Boundary boundary) {
+  const Key key{destination, source, end_lt};
+  auto next = entries.lower_bound(key);
+  if (next != entries.end() && matches_queue(next->first, destination, source) && next->second.covers(boundary)) {
+    return;
+  }
+  if (next != entries.end() && next->first == key) {
+    next = entries.erase(next);
+  }
+  // Boundaries strictly decrease with end_lt. Only a contiguous suffix before this key can be dominated.
+  while (next != entries.begin()) {
+    auto prev = std::prev(next);
+    if (!matches_queue(prev->first, destination, source) || !boundary.covers(prev->second)) {
+      break;
+    }
+    entries.erase(prev);
+  }
+  entries.emplace_hint(next, key, std::move(boundary));
+  prefix_depths_.emplace(ton::shard_pfx_len(destination), source.pfx_len());
+}
+
+bool DirectProcessedInfo::already_processed(const EnqueuedMsgDescr& msg) const {
+  for (auto [dst_depth, src_depth] : prefix_depths_) {
+    auto destination = ton::shard_prefix(msg.next_prefix_, dst_depth).shard;
+    auto source = ton::shard_prefix(msg.cur_prefix_, src_depth);
+    auto it = entries.upper_bound(Key{destination, source, msg.enqueued_lt_});
+    if (it != entries.end() && matches_queue(it->first, destination, source) && it->second.covers(msg.lt_, msg.hash_)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool DirectProcessedInfo::unpack(ton::ShardIdFull owner, Ref<vm::Cell> root, std::size_t max_entries) {
+  if (root.is_null()) {
+    *this = {};
+    return true;
+  }
+  DirectProcessedInfo decoded;
+  vm::Dictionary dict{std::move(root), 224};
+  bool valid = dict.check_for_each([&](Ref<vm::CellSlice> value, td::ConstBitPtr key, int) {
+    ton::ShardId dst = key.get_uint(64);
+    ton::ShardIdFull src{static_cast<ton::WorkchainId>((key + 64).get_int(32)), (key + 96).get_uint(64)};
+    auto end = (key + 160).get_uint(64);
+    auto size = decoded.entries.size();
+    Boundary point;
+    if (size == max_entries || !dst || !src.is_valid_ext() || !ton::shard_is_ancestor(owner.shard, dst) ||
+        !point.unpack(value.write()) || !point.last_inmsg_lt || point.last_inmsg_lt >= end) {
+      return false;
+    }
+    decoded.observe(dst, src, end, std::move(point));
+    return decoded.entries.size() > size;
+  });
+  if (valid) {
+    *this = std::move(decoded);
+  }
+  return valid;
+}
+
+Ref<vm::Cell> DirectProcessedInfo::pack() const {
+  vm::Dictionary dict{224};
+  for (const auto& [key, point] : entries) {
+    const auto& [dst, src, end] = key;
+    td::BitArray<224> bits;
+    bits.bits().store_uint(dst, 64);
+    (bits.bits() + 64).store_int(src.workchain, 32);
+    (bits.bits() + 96).store_uint(src.shard, 64);
+    (bits.bits() + 160).store_uint(end, 64);
+    vm::CellBuilder value;
+    CHECK(point.pack(value) && dict.set_builder(bits, value, vm::Dictionary::SetMode::Add));
+  }
+  return dict.get_root_cell();
+}
+
+void DirectProcessedInfo::split(ton::ShardId destination) {
+  DirectProcessedInfo retained;
+  retained.combine(*this, destination);
+  *this = std::move(retained);
+}
+
+void DirectProcessedInfo::combine(const DirectProcessedInfo& other, ton::ShardId destination) {
+  for (const auto& [key, point] : other.entries) {
+    const auto& [dst, src, end] = key;
+    if (ton::shard_intersects(dst, destination)) {
+      observe(ton::shard_intersection(dst, destination), src, end, point);
+    }
+  }
+}
+
+static ton::LogicalTime registered_source_end_lt(const ShardConfig& config, ton::ShardIdFull source) {
+  if (auto tip = config.get_shard_hash(source, false); tip.not_null()) {
+    return tip->end_lt();
+  }
+  // After a source split, every descendant must have reached this logical time.
+  auto children = config.get_intersecting_shard_hash_ids(source);
+  auto end_lt = std::numeric_limits<ton::LogicalTime>::max();
+  for (const auto& id : children) {
+    auto tip = config.get_shard_hash(id.shard_full());
+    if (tip.is_null()) {
+      return 0;
+    }
+    end_lt = std::min(end_lt, tip->end_lt());
+  }
+  return children.empty() ? 0 : end_lt;
+}
+
+void DirectProcessedInfo::prune(const std::vector<MsgProcessedUpto>& cursors, ton::BlockSeqno mc_seqno,
+                                const ShardConfig& config) {
+  std::map<ton::ShardIdFull, ton::LogicalTime> confirmed;
+  auto removed = std::erase_if(entries, [&](const auto& entry) {
+    const auto& [dst, src, end] = entry.first;
+    const auto& [lt, hash] = entry.second;
+    if (std::none_of(cursors.begin(), cursors.end(), [&](const MsgProcessedUpto& cursor) {
+          return cursor.mc_seqno == mc_seqno && cursor.contains(dst, lt, hash.bits(), mc_seqno);
+        })) {
+      return false;
+    }
+    auto [it, inserted] = confirmed.try_emplace(src, 0);
+    if (inserted) {
+      it->second = registered_source_end_lt(config, src);
+    }
+    return end <= it->second;
+  });
+  if (removed) {
+    prefix_depths_.clear();
+    for (const auto& [key, point] : entries) {
+      prefix_depths_.emplace(ton::shard_pfx_len(std::get<0>(key)), std::get<1>(key).pfx_len());
+    }
+  }
+}
+
 MsgProcessedUptoCollection::MsgProcessedUptoCollection(ton::ShardIdFull _owner, Ref<vm::CellSlice> cs_ref)
     : owner(_owner) {
   vm::Dictionary dict{std::move(cs_ref), 96};
   valid = dict.check_for_each([&](Ref<vm::CellSlice> value, td::ConstBitPtr key, int n) -> bool {
-    if (value->size_ext() != 64 + 256) {
-      return false;
-    }
     list.emplace_back();
     MsgProcessedUpto& z = list.back();
     z.shard = key.get_uint(64);
     z.mc_seqno = (unsigned)((key + 64).get_uint(32));
-    z.last_inmsg_lt = value.write().fetch_ulong(64);
-    return value.write().fetch_bits_to(z.last_inmsg_hash) && z.shard && ton::shard_contains(owner.shard, z.shard);
+    return z.shard && ton::shard_contains(owner.shard, z.shard) && z.unpack(value.write());
   });
 }
 
 std::unique_ptr<MsgProcessedUptoCollection> MsgProcessedUptoCollection::unpack(ton::ShardIdFull _owner,
-                                                                               Ref<vm::CellSlice> cs_ref) {
+                                                                               Ref<vm::CellSlice> cs_ref,
+                                                                               Ref<vm::Cell> direct_root,
+                                                                               std::size_t direct_limit) {
   auto v = std::make_unique<MsgProcessedUptoCollection>(_owner, std::move(cs_ref));
-  return v && v->valid ? std::move(v) : std::unique_ptr<MsgProcessedUptoCollection>{};
+  if (!v->valid || !v->direct.unpack(_owner, std::move(direct_root), direct_limit)) {
+    return {};
+  }
+  return v;
+}
+
+std::unique_ptr<MsgProcessedUptoCollection> MsgProcessedUptoCollection::unpack(
+    ton::ShardIdFull owner, const gen::OutMsgQueueInfo::Record& queue) {
+  Ref<vm::Cell> direct_root;
+  if (!unpack_direct_proc_info(queue.extra, direct_root)) {
+    return {};
+  }
+  return unpack(owner, queue.proc_info, std::move(direct_root));
 }
 
 bool MsgProcessedUpto::contains(const MsgProcessedUpto& other) const& {
-  return ton::shard_is_ancestor(shard, other.shard) && mc_seqno >= other.mc_seqno &&
-         (last_inmsg_lt > other.last_inmsg_lt ||
-          (last_inmsg_lt == other.last_inmsg_lt && !(last_inmsg_hash < other.last_inmsg_hash)));
+  return contains(other.shard, other.last_inmsg_lt, other.last_inmsg_hash.bits(), other.mc_seqno);
 }
 
 bool MsgProcessedUpto::contains(ton::ShardId other_shard, ton::LogicalTime other_lt, td::ConstBitPtr other_hash,
                                 ton::BlockSeqno other_mc_seqno) const& {
-  return ton::shard_is_ancestor(shard, other_shard) && mc_seqno >= other_mc_seqno &&
-         (last_inmsg_lt > other_lt || (last_inmsg_lt == other_lt && !(last_inmsg_hash < other_hash)));
+  return ton::shard_is_ancestor(shard, other_shard) && mc_seqno >= other_mc_seqno && covers(other_lt, other_hash);
 }
 
 bool MsgProcessedUptoCollection::insert(ton::BlockSeqno mc_seqno, ton::LogicalTime last_proc_lt,
@@ -500,8 +679,7 @@ bool MsgProcessedUptoCollection::pack(vm::CellBuilder& cb) {
     vm::CellBuilder cb2;
     key.bits().store_uint(z.shard, 64);
     (key.bits() + 64).store_uint(z.mc_seqno, 32);
-    if (!(cb2.store_long_bool(z.last_inmsg_lt) && cb2.store_bits_bool(z.last_inmsg_hash) &&
-          dict.set_builder(key, cb2, vm::Dictionary::SetMode::Add))) {
+    if (!(z.pack(cb2) && dict.set_builder(key, cb2, vm::Dictionary::SetMode::Add))) {
       return false;
     }
   }
@@ -527,6 +705,7 @@ bool MsgProcessedUptoCollection::split(ton::ShardIdFull new_owner) {
   }
   list.resize(j);
   owner = new_owner;
+  direct.split(new_owner.shard);
   return compactify();
 }
 
@@ -534,6 +713,7 @@ bool MsgProcessedUptoCollection::combine_with(const MsgProcessedUptoCollection& 
   if (!(other.owner == owner || ton::shard_is_sibling(other.owner, owner))) {
     return false;
   }
+  direct.combine(other.direct);
   list.insert(list.end(), other.list.begin(), other.list.end());
   if (owner != other.owner) {
     owner = ton::shard_parent(owner);
@@ -542,15 +722,7 @@ bool MsgProcessedUptoCollection::combine_with(const MsgProcessedUptoCollection& 
 }
 
 bool MsgProcessedUpto::already_processed(const EnqueuedMsgDescr& msg) const {
-  // LOG(DEBUG) << "compare msg (" << msg.lt_ << "," << msg.hash_.to_hex() << ") against record's (" << last_inmsg_lt
-  //            << "," << last_inmsg_hash.to_hex() << ")";
-  if (msg.lt_ > last_inmsg_lt) {
-    return false;
-  }
-  if (!ton::shard_contains(shard, msg.next_prefix_.account_id_prefix)) {
-    return false;
-  }
-  if (msg.lt_ == last_inmsg_lt && last_inmsg_hash < msg.hash_) {
+  if (!covers(msg.lt_, msg.hash_) || !ton::shard_contains(shard, msg.next_prefix_.account_id_prefix)) {
     return false;
   }
   if (msg.same_workchain() && ton::shard_contains(shard, msg.cur_prefix_.account_id_prefix)) {
@@ -575,7 +747,7 @@ bool MsgProcessedUptoCollection::already_processed(const EnqueuedMsgDescr& msg) 
       return true;
     }
   }
-  return false;
+  return direct.already_processed(msg);
 }
 
 bool MsgProcessedUptoCollection::can_check_processed() const {
@@ -782,7 +954,7 @@ double BlockLimitStatus::load_fraction(unsigned cls) const {
 //    total_balance{,_extra}, total_validator_fees
 // SETS: out_msg_queue, processed_upto_, ihr_pending (via unpack_out_msg_queue_info)
 // SETS: utime_, lt_
-td::Status ShardState::unpack_state(ton::BlockIdExt blkid, Ref<vm::Cell> prev_state_root) {
+td::Status ShardState::unpack_state(ton::BlockIdExt blkid, Ref<vm::Cell> prev_state_root, std::size_t direct_limit) {
   if (!blkid.is_valid()) {
     return td::Status::Error(-666, "invalid block id supplied to ShardState::unpack");
   }
@@ -885,11 +1057,11 @@ td::Status ShardState::unpack_state(ton::BlockIdExt blkid, Ref<vm::Cell> prev_st
       block_create_stats_ = std::make_unique<vm::Dictionary>(256);
     }
   }
-  return unpack_out_msg_queue_info(std::move(state.out_msg_queue_info));
+  return unpack_out_msg_queue_info(std::move(state.out_msg_queue_info), direct_limit);
 }
 
 // SETS: out_msg_queue, processed_upto_, ihr_pending
-td::Status ShardState::unpack_out_msg_queue_info(Ref<vm::Cell> out_msg_queue_info) {
+td::Status ShardState::unpack_out_msg_queue_info(Ref<vm::Cell> out_msg_queue_info, std::size_t direct_limit) {
   block::gen::OutMsgQueueInfo::Record qinfo;
   if (!tlb::unpack_cell(std::move(out_msg_queue_info), qinfo)) {
     return td::Status::Error(-666, "cannot unpack OutMsgQueueInfo in the state of "s + id_.to_str());
@@ -906,19 +1078,25 @@ td::Status ShardState::unpack_out_msg_queue_info(Ref<vm::Cell> out_msg_queue_inf
     return td::Status::Error(
         -666, "ProcessedInfo in the state of "s + id_.to_str() + " is invalid according to automated validity checks");
   }
-  processed_upto_ = block::MsgProcessedUptoCollection::unpack(ton::ShardIdFull(id_), std::move(qinfo.proc_info));
+  Ref<vm::Cell> direct_root;
   ihr_pending_ = std::make_unique<vm::Dictionary>(320);
   if (qinfo.extra.write().fetch_long(1)) {
-    block::gen::OutMsgQueueExtra::Record extra;
-    if (!block::tlb::csr_unpack(qinfo.extra, extra)) {
+    OutMsgQueueExtra extra;
+    if (!unpack_queue_extra(qinfo.extra.write(), extra) || !qinfo.extra->empty_ext()) {
       return td::Status::Error(-666, "cannot unpack OutMsgQueueExtre in the state of "s + id_.to_str());
     }
+    direct_root = std::move(extra.direct_proc_info);
     dispatch_queue_ = std::make_unique<vm::AugmentedDictionary>(extra.dispatch_queue, 256, tlb::aug_DispatchQueue);
     if (extra.out_queue_size.write().fetch_long(1)) {
       out_msg_queue_size_ = extra.out_queue_size->prefetch_ulong(48);
     }
   } else {
     dispatch_queue_ = std::make_unique<vm::AugmentedDictionary>(256, tlb::aug_DispatchQueue);
+  }
+  processed_upto_ = MsgProcessedUptoCollection::unpack(id_.shard_full(), std::move(qinfo.proc_info),
+                                                       std::move(direct_root), direct_limit);
+  if (!processed_upto_) {
+    return td::Status::Error("invalid processed message ranges in shard state");
   }
   auto shard1 = id_.shard_full();
   td::BitArray<64> pfx{(long long)shard1.shard};
@@ -965,8 +1143,9 @@ td::Status ShardState::check_mc_blk_seqno(ton::BlockSeqno last_mc_block_seqno) c
 
 td::Status ShardState::unpack_state_ext(ton::BlockIdExt id, Ref<vm::Cell> state_root, int global_id,
                                         ton::BlockSeqno prev_mc_block_seqno, bool after_split, bool clear_history,
-                                        std::function<bool(ton::BlockSeqno)> for_each_mcseqno_func) {
-  TRY_STATUS(unpack_state(id, std::move(state_root)));
+                                        std::function<bool(ton::BlockSeqno)> for_each_mcseqno_func,
+                                        std::size_t direct_limit) {
+  TRY_STATUS(unpack_state(id, std::move(state_root), direct_limit));
   TRY_STATUS(check_global_id(global_id));
   TRY_STATUS(check_mc_blk_seqno(prev_mc_block_seqno));
   TRY_STATUS(check_before_split(after_split));

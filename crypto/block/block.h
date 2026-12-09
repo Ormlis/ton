@@ -17,7 +17,11 @@
     Copyright 2017-2020 Telegram Systems LLP
 */
 #pragma once
+#include <limits>
+#include <map>
 #include <ostream>
+#include <set>
+#include <tuple>
 
 #include "common/refcnt.hpp"
 #include "td/utils/CancellationToken.h"
@@ -158,15 +162,29 @@ struct EnqueuedMsgDescr {
 
 using compute_shard_end_lt_func_t = std::function<ton::LogicalTime(ton::AccountIdPrefixFull)>;
 
-struct MsgProcessedUpto {
-  ton::ShardId shard;
-  ton::BlockSeqno mc_seqno;
+struct MsgProcessedBoundary {
   ton::LogicalTime last_inmsg_lt;
   ton::Bits256 last_inmsg_hash;
+
+  template <typename Hash>
+  bool covers(ton::LogicalTime lt, const Hash& hash) const {
+    return lt < last_inmsg_lt || (lt == last_inmsg_lt && !(last_inmsg_hash < hash));
+  }
+  bool covers(const MsgProcessedBoundary& other) const {
+    return covers(other.last_inmsg_lt, other.last_inmsg_hash);
+  }
+  bool operator==(const MsgProcessedBoundary&) const = default;
+  bool unpack(vm::CellSlice& cs);
+  bool pack(vm::CellBuilder& cb) const;
+};
+
+struct MsgProcessedUpto : MsgProcessedBoundary {
+  ton::ShardId shard;
+  ton::BlockSeqno mc_seqno;
   compute_shard_end_lt_func_t compute_shard_end_lt;
   MsgProcessedUpto() = default;
   MsgProcessedUpto(ton::ShardId _shard, ton::BlockSeqno _mcseqno, ton::LogicalTime _lt, td::ConstBitPtr _hash)
-      : shard(_shard), mc_seqno(_mcseqno), last_inmsg_lt(_lt), last_inmsg_hash(_hash) {
+      : MsgProcessedBoundary{_lt, _hash}, shard(_shard), mc_seqno(_mcseqno) {
   }
   bool operator<(const MsgProcessedUpto& other) const& {
     return shard < other.shard || (shard == other.shard && mc_seqno < other.mc_seqno);
@@ -187,14 +205,49 @@ static inline std::ostream& operator<<(std::ostream& os, const MsgProcessedUpto&
   return proc.print(os);
 }
 
+class ShardConfig;
+
+struct DirectProcessedInfo {
+  using Key = std::tuple<ton::ShardId, ton::ShardIdFull, ton::LogicalTime>;  // (destination, source, end_lt)
+  using Boundary = MsgProcessedBoundary;                                     // (lt, hash)
+  std::map<Key, Boundary> entries;
+
+  static constexpr std::size_t admission_limit = 256;
+  std::size_t available_neighbor_refs() const {
+    return admission_limit - std::min(entries.size(), admission_limit);
+  }
+
+  void observe(ton::ShardId destination, ton::ShardIdFull source, ton::LogicalTime end_lt, Boundary boundary);
+  bool already_processed(const EnqueuedMsgDescr& msg) const;
+  bool unpack(ton::ShardIdFull owner, Ref<vm::Cell> root,
+              std::size_t max_entries = std::numeric_limits<std::size_t>::max());
+  Ref<vm::Cell> pack() const;
+  void split(ton::ShardId destination);
+  void combine(const DirectProcessedInfo& other, ton::ShardId destination = ton::shardIdAll);
+  void prune(const std::vector<MsgProcessedUpto>& cursors, ton::BlockSeqno mc_seqno, const ShardConfig& config);
+
+ private:
+  std::set<std::pair<int, int>> prefix_depths_;
+};
+
+using OutMsgQueueExtra = gen::OutMsgQueueExtra_aux::Record;
+
+bool unpack_queue_extra(vm::CellSlice& cs, OutMsgQueueExtra& extra);
+bool unpack_direct_proc_info(Ref<vm::CellSlice> maybe_extra, Ref<vm::Cell>& root);
+
 struct MsgProcessedUptoCollection {
   ton::ShardIdFull owner;
   bool valid{false};
   std::vector<MsgProcessedUpto> list;
+  DirectProcessedInfo direct;
   MsgProcessedUptoCollection(ton::ShardIdFull _owner) : owner(_owner) {
   }
   MsgProcessedUptoCollection(ton::ShardIdFull _owner, Ref<vm::CellSlice> cs_ref);
-  static std::unique_ptr<MsgProcessedUptoCollection> unpack(ton::ShardIdFull _owner, Ref<vm::CellSlice> cs_ref);
+  static std::unique_ptr<MsgProcessedUptoCollection> unpack(ton::ShardIdFull owner,
+                                                            const gen::OutMsgQueueInfo::Record& queue);
+  static std::unique_ptr<MsgProcessedUptoCollection> unpack(
+      ton::ShardIdFull _owner, Ref<vm::CellSlice> cs_ref, Ref<vm::Cell> direct_root = {},
+      std::size_t direct_limit = std::numeric_limits<std::size_t>::max());
   bool is_valid() const {
     return valid;
   }
@@ -465,16 +518,18 @@ struct ShardState {
     id_.invalidate();
     return false;
   }
-  td::Status unpack_state(ton::BlockIdExt id, Ref<vm::Cell> state_root);
+  td::Status unpack_state(ton::BlockIdExt id, Ref<vm::Cell> state_root,
+                          std::size_t direct_limit = std::numeric_limits<std::size_t>::max());
   td::Status unpack_state_ext(ton::BlockIdExt id, Ref<vm::Cell> state_root, int global_id,
                               ton::BlockSeqno prev_mc_block_seqno, bool after_split, bool clear_history,
-                              std::function<bool(ton::BlockSeqno)> for_each_mcseqno);
+                              std::function<bool(ton::BlockSeqno)> for_each_mcseqno,
+                              std::size_t direct_limit = std::numeric_limits<std::size_t>::max());
   td::Status merge_with(ShardState& sib);
   td::Result<std::unique_ptr<vm::AugmentedDictionary>> compute_split_out_msg_queue(ton::ShardIdFull subshard);
   td::Result<std::shared_ptr<block::MsgProcessedUptoCollection>> compute_split_processed_upto(
       ton::ShardIdFull subshard);
   td::Status split(ton::ShardIdFull subshard);
-  td::Status unpack_out_msg_queue_info(Ref<vm::Cell> out_msg_queue_info);
+  td::Status unpack_out_msg_queue_info(Ref<vm::Cell> out_msg_queue_info, std::size_t direct_limit);
   bool clear_load_history() {
     overload_history_ = underload_history_ = 0;
     return true;

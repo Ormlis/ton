@@ -1178,7 +1178,7 @@ void Collator::got_neighbor_msg_queue(unsigned i, Ref<OutMsgQueueProof> res) {
       qinfo.proc_info->print_rec(sb);
     };
   }
-  descr.processed_upto = block::MsgProcessedUptoCollection::unpack(descr.shard(), qinfo.proc_info);
+  descr.processed_upto = block::MsgProcessedUptoCollection::unpack(descr.shard(), qinfo);
   if (!descr.processed_upto) {
     fatal_error("cannot unpack ProcessedUpto in neighbor output queue info for neighbor "s + descr.blk_.to_str());
     return;
@@ -6082,18 +6082,25 @@ bool Collator::compute_out_msg_queue_info(Ref<vm::Cell>& out_msg_queue_info) {
   vm::CellBuilder cb;
   // out_msg_queue_extra#0 dispatch_queue:DispatchQueue out_queue_size:(Maybe uint48) = OutMsgQueueExtra;
   // ... extra:(Maybe OutMsgQueueExtra)
-  if (!dispatch_queue_->is_empty() || store_out_msg_queue_size_) {
-    if (!(cb.store_long_bool(1, 1) && cb.store_long_bool(0, 4) && dispatch_queue_->append_dict_to_bool(cb))) {
+  bool has_direct_proc_info = !processed_upto_->direct.entries.empty();
+  if (!dispatch_queue_->is_empty() || store_out_msg_queue_size_ || has_direct_proc_info) {
+    vm::CellBuilder direct_extra_cb;
+    auto& extra_cb = has_direct_proc_info ? direct_extra_cb : cb;
+
+    if (!(cb.store_long_bool(1, 1) && cb.store_long_bool(has_direct_proc_info, 4) &&
+          dispatch_queue_->append_dict_to_bool(extra_cb))) {
       return false;
     }
-    if (!(cb.store_bool_bool(store_out_msg_queue_size_) &&
-          (!store_out_msg_queue_size_ || cb.store_long_bool(out_msg_queue_size_, 48)))) {
+    if (!(extra_cb.store_bool_bool(store_out_msg_queue_size_) &&
+          (!store_out_msg_queue_size_ || extra_cb.store_long_bool(out_msg_queue_size_, 48)))) {
       return false;
     }
-  } else {
-    if (!cb.store_long_bool(0, 1)) {
+    if (has_direct_proc_info && !(direct_extra_cb.store_ref_bool(processed_upto_->direct.pack()) &&
+                                  cb.store_builder_ref_bool(std::move(direct_extra_cb)))) {
       return false;
     }
+  } else if (!cb.store_long_bool(0, 1)) {
+    return false;
   }
   vm::CellSlice maybe_extra = cb.as_cellslice();
   cb.reset();

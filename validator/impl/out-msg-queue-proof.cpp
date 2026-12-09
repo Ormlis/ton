@@ -72,6 +72,12 @@ static td::Result<std::vector<td::int32>> process_queue(
   for (auto& b : blocks) {
     TRY_STATUS_PREFIX(check_no_prunned(*b.second.proc_info), "invalid proc_info proof: ")
     dfs_cs(*b.second.proc_info);
+    Ref<vm::Cell> direct_proc_info;
+    if (!block::unpack_direct_proc_info(b.second.extra, direct_proc_info)) {
+      return td::Status::Error("invalid direct_proc_info");
+    }
+    TRY_STATUS_PREFIX(check_no_prunned(direct_proc_info), "invalid direct_proc_info proof: ")
+    dfs(direct_proc_info);
     neighbors.emplace_back(b.first, b.second.out_queue->prefetch_ref());
   }
 
