@@ -139,6 +139,7 @@ class ShardTopBlockDescrQ final : public ShardTopBlockDescrQBase {
   CatchainSeqno catchain_seqno_{0};
   td::uint32 validator_set_hash_{0};
   BlockSeqno vert_seqno_{~0U};
+  BlockSeqno last_want_merge_seqno_{0};
   ValidatorWeight sig_weight_{0};
   td::Ref<block::BlockSignatureSet> sig_set_;
   std::vector<Ref<vm::Cell>> proof_roots_;

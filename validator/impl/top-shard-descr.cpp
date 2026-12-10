@@ -100,6 +100,9 @@ td::Status ShardTopBlockDescrQ::unpack_one_proof(BlockIdExt& cur_id, Ref<vm::Cel
     gen_utime_ = first_gen_utime_ = info.gen_utime;
     vert_seqno_ = info.vert_seq_no;
   } else {
+    if (info.want_merge) {
+      last_want_merge_seqno_ = std::max(last_want_merge_seqno_, cur_id.seqno());
+    }
     auto nx_mc_seqno = chain_mc_blk_ids_.back().id.seqno;
     if (nx_mc_seqno < mc_blkid.id.seqno) {
       return td::Status::Error(
@@ -529,6 +532,14 @@ td::Result<Ref<block::McShardHash>> ShardTopBlockDescrQ::check_queue_dependency(
     if (tip.is_null() || (id == shard() && tip->seqno() == 0) || tip->before_split() || tip->before_merge() ||
         !tip->is_fsm_none()) {
       return td::Status::Error("queue dependency crosses a shard topology transition");
+    }
+    if (id == shard()) {
+      auto wc = config->get_workchain_info(id.workchain);
+      auto depth = shard_prefix_length(id);
+      if (wc.is_null() || depth > wc->max_split ||
+          (depth > wc->min_split && (tip->want_merge_ || last_want_merge_seqno_ > tip->seqno()))) {
+        return td::Status::Error("source shard may merge before the referenced block");
+      }
     }
   }
   int flags = 0;
