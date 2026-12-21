@@ -419,9 +419,9 @@ class Collator final : public td::actor::Actor {
 
   Ref<vm::Cell> collate_shard_block_descr_set();
   bool prepare_proofs();
-  bool create_collated_data();
+  bool create_collated_data(td::BufferSlice& projected);
 
-  bool create_block_candidate();
+  bool create_block_candidate(td::BufferSlice projected);
   void return_block_candidate();
   bool update_last_proc_int_msg(const std::pair<ton::LogicalTime, ton::Bits256>& new_lt_hash);
 

@@ -21,6 +21,7 @@
 #include <iostream>
 
 #include "cells/MerkleUpdate.h"
+#include "td/utils/ScopeGuard.h"
 #include "td/utils/Slice-decl.h"
 #include "td/utils/bits.h"
 #include "td/utils/crypto.h"
@@ -513,6 +514,11 @@ std::string BagOfCells::extract_string() const {
 // Changes in this function may require corresponding changes in crypto/vm/large-boc-serializer.cpp
 template <typename WriterT>
 td::Result<std::size_t> BagOfCells::serialize_to_impl(WriterT& writer, int mode) {
+  return write_boc<false>(writer, mode);
+}
+
+template <bool projected, typename WriterT>
+td::Result<std::size_t> BagOfCells::write_boc(WriterT& writer, int mode) {
   auto store_ref = [&](unsigned long long value) { writer.store_uint(value, info.ref_byte_size); };
   auto store_offset = [&](unsigned long long value) { writer.store_uint(value, info.offset_byte_size); };
 
@@ -580,15 +586,21 @@ td::Result<std::size_t> BagOfCells::serialize_to_impl(WriterT& writer, int mode)
   }
   for (int i = 0; i < cell_count; ++i) {
     const auto& dc_info = cell_list_[cell_count - 1 - i];
-    const Ref<DataCell>& dc = dc_info.dc_ref;
-    bool with_hash = (mode & Mode::WithIntHashes) && !dc_info.wt;
-    if (dc_info.is_root_cell && (mode & Mode::WithTopHash)) {
-      with_hash = true;
+    if constexpr (projected) {
+      DCHECK(mode == WithCRC32C);
+      const auto* bytes = serialized.data() + dc_info.proof_offset;
+      writer.store_bytes(bytes, 2 + (bytes[1] + 1) / 2);
+    } else {
+      const Ref<DataCell>& dc = dc_info.dc_ref;
+      bool with_hash = (mode & Mode::WithIntHashes) && !dc_info.wt;
+      if (dc_info.is_root_cell && (mode & Mode::WithTopHash)) {
+        with_hash = true;
+      }
+      unsigned char buf[Cell::max_serialized_bytes];
+      int s = dc->serialize(buf, Cell::max_serialized_bytes, with_hash);
+      writer.store_bytes(buf, s);
+      DCHECK(dc->size_refs() == dc_info.ref_num);
     }
-    unsigned char buf[Cell::max_serialized_bytes];
-    int s = dc->serialize(buf, Cell::max_serialized_bytes, with_hash);
-    writer.store_bytes(buf, s);
-    DCHECK(dc->size_refs() == dc_info.ref_num);
     // std::cerr << (dc_info.is_special() ? '*' : ' ') << i << '<' << (int)dc_info.wt << ">:";
     for (unsigned j = 0; j < dc_info.ref_num; ++j) {
       int k = cell_count - 1 - dc_info.ref_idx[j];
@@ -613,6 +625,218 @@ td::Result<std::size_t> BagOfCells::serialize_to_impl(WriterT& writer, int mode)
   }
   DCHECK(writer.empty());
   return writer.position();
+}
+
+// Materializing the projected DAG would compute its extra hashes only to
+// discard them in mode 2. At level zero all projections preserve hash(0).
+// Hence distinct original hashes remain distinct. The projection cache in
+// the reference builder also uses the original hash for the first visit.
+// Prefix cells are unprojected. They can coincide with an unmodified result,
+// but not with a projection carrying level 3 if none has that level.
+class ProjectedBoc {
+ public:
+  static td::BufferSlice run(const std::vector<Ref<Cell>>& prefix, const std::vector<Ref<Cell>>& proof_roots,
+                             ProofStorageStat& reads) {
+    return ProjectedBoc(reads).serialize(prefix, proof_roots);
+  }
+
+ private:
+  BagOfCells boc_;
+  ProofStorageStat& reads_;
+
+  explicit ProjectedBoc(ProofStorageStat& reads) : reads_(reads) {
+  }
+
+  // Prefix import normally runs after all proof reads. Do not warm a
+  // shared lazy leaf or trigger a usage callback ahead of that traversal.
+  bool resident(const Ref<Cell>& cell, td::HashSet<CellHash>& seen, int depth) {
+    if (depth > boc_.max_depth || cell.is_null() || cell->is_virtualized() || !cell->get_tree_node().empty() ||
+        !cell->is_loaded()) {
+      return false;
+    }
+    if (!seen.insert(cell->get_hash()).second) {
+      return true;
+    }
+    auto r = cell->load_cell();
+    if (r.is_error()) {
+      return false;
+    }
+    const auto& loaded = r.ok();
+    if (!loaded.tree_node.empty() || loaded.data_cell->get_level() == Cell::max_level) {
+      return false;
+    }
+    for (unsigned j = 0; j < loaded.data_cell->size_refs(); ++j) {
+      if (!resident(loaded.data_cell->get_ref(j), seen, depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  td::BufferSlice serialize(const std::vector<Ref<Cell>>& prefix, const std::vector<Ref<Cell>>& proof_roots) {
+    const size_t count = prefix.size() + proof_roots.size();
+    if (!count || count > BagOfCells::default_max_roots) {
+      return {};
+    }
+    boc_.roots.reserve(count);
+    td::HashSet<CellHash> seen;
+    for (const auto& cell : prefix) {
+      if (!resident(cell, seen, 0)) {
+        return {};
+      }
+      auto res = boc_.import_cell(cell, 0);
+      if (res.is_error()) {
+        return {};
+      }
+      boc_.roots.emplace_back(Ref<Cell>{}, res.move_as_ok());
+    }
+    const auto estimate = std::min<size_t>(reads_.estimate_proof_size(), 8u << 20);
+    const auto expected = std::min<size_t>(reads_.cells_.size(), 256u << 10);
+    // No insertions during traversal. Every child of a loaded cell has
+    // an entry in the read set. Leave the input unchanged even on fallback.
+    SCOPE_EXIT {
+      for (auto& it : reads_.cells_) {
+        it.second.projection = -1;
+      }
+    };
+    boc_.cell_list_.reserve(boc_.cell_list_.size() + expected);
+    boc_.serialized.reserve(estimate);
+    for (auto& info : boc_.cell_list_) {
+      info.proof_offset = td::narrow_cast<td::uint32>(boc_.serialized.size());
+      write_data_cell(*info.dc_ref, 0);
+    }
+    for (const auto& root : proof_roots) {
+      int idx = visit(root, 0);
+      if (idx < 0) {
+        return {};
+      }
+      boc_.roots.emplace_back(Ref<Cell>{}, idx);
+    }
+    boc_.root_count = static_cast<int>(count);
+    boc_.reorder_cells();
+    auto size = boc_.estimate_serialized_size(BagOfCells::WithCRC32C);
+    if (!size) {
+      return {};
+    }
+    td::BufferSlice buffer(size);
+    auto dst = buffer.as_slice().ubegin();
+    boc_writers::BufferWriter writer{dst, dst + size};
+    auto result = boc_.write_boc<true>(writer, BagOfCells::WithCRC32C);
+    if (result.is_error() || result.ok() != size) {
+      return {};
+    }
+    return buffer;
+  }
+
+  void write_data_cell(const DataCell& cell, unsigned mask) {
+    unsigned char data[Cell::max_serialized_bytes];
+    int bytes = cell.serialize(data, Cell::max_serialized_bytes, false);
+    data[0] |= static_cast<unsigned char>(mask << 5);
+    boc_.serialized.insert(boc_.serialized.end(), data, data + bytes);
+  }
+
+  void write_pruned(const Cell& cell) {
+    // Exotic cell, zero references. The only included level is zero.
+    constexpr auto mask = 1u << (Cell::max_level - 1);
+    constexpr unsigned size = 2 + Cell::hash_bytes + Cell::depth_bytes;
+    unsigned char data[2 + size] = {8 | (mask << 5), size * 2,
+                                    static_cast<unsigned char>(Cell::SpecialType::PrunnedBranch), mask};
+    std::memcpy(data + 4, cell.get_hash(0).as_slice().data(), Cell::hash_bytes);
+    DataCell::store_depth(data + 4 + Cell::hash_bytes, cell.get_depth(0));
+    boc_.serialized.insert(boc_.serialized.end(), std::begin(data), std::end(data));
+  }
+
+  int visit(const Ref<Cell>& cell, int depth) {
+    if (depth > boc_.max_depth || cell.is_null() || cell->get_level() != 0 || cell->is_virtualized() ||
+        !cell->get_tree_node().empty()) {
+      return -1;
+    }
+    const CellHash& hash = cell->get_hash();
+    auto it = reads_.cells_.find(hash);
+    if (it == reads_.cells_.end()) {
+      return -1;
+    }
+    auto& entry = it->second;
+    if (entry.projection >= 0) {
+      return entry.projection;
+    }
+    bool prune = entry.status != ProofStorageStat::c_loaded;
+    Ref<DataCell> data;
+    if (!cell->is_loaded()) {
+      if (!prune) {
+        return -1;
+      }
+    } else {
+      auto r = cell->load_cell();
+      if (r.is_error()) {
+        return -1;
+      }
+      auto loaded = r.move_as_ok();
+      data = std::move(loaded.data_cell);
+      if (!loaded.tree_node.empty() || data->get_level() != 0) {
+        return -1;
+      }
+      // Match CellBuilder::create_pruned_branch's short-leaf exception.
+      if (prune && !data->size_refs() && data->size() <= 8 + 16 + 256) {
+        prune = false;
+      }
+    }
+    constexpr auto raised = 1u << (Cell::max_level - 1);
+    std::array<int, 4> refs{};
+    unsigned mask = prune ? raised : 0;
+    unsigned weight = 1;
+    unsigned count = 0;
+    if (!prune) {
+      count = data->size_refs();
+      if (count && data->is_special()) {
+        return -1;
+      }
+      for (unsigned i = 0; i < count; ++i) {
+        int idx = visit(data->get_ref(i), depth + 1);
+        if (idx < 0) {
+          return -1;
+        }
+        refs[i] = idx;
+        const auto& child = boc_.cell_list_[idx];
+        weight += child.wt;
+        if (child.hcnt > 1) {
+          mask = raised;
+        }
+      }
+      if (!mask) {
+        auto meta = boc_.cells.find(hash);
+        if (meta != boc_.cells.end()) {
+          entry.projection = meta->second;
+          return meta->second;
+        }
+      }
+    }
+    if (boc_.serialized.size() >= (1u << 28)) {
+      return -1;
+    }
+    auto pos = static_cast<td::uint32>(boc_.serialized.size());
+    if (prune) {
+      write_pruned(*cell);
+    } else {
+      write_data_cell(*data, mask);
+    }
+    auto index = boc_.cell_count++;
+    boc_.cell_list_.emplace_back(Ref<DataCell>{}, count, refs);
+    auto& info = boc_.cell_list_.back();
+    info.proof_offset = pos;
+    info.hcnt = mask ? 2 : 1;
+    info.wt = static_cast<unsigned char>(std::min(weight, 255u));
+    info.new_idx = -1;
+    boc_.data_bytes += boc_.serialized.size() - pos;
+    boc_.int_refs += count;
+    entry.projection = index;
+    return index;
+  }
+};
+
+td::BufferSlice try_serialize_projected_boc(const std::vector<Ref<Cell>>& prefix,
+                                            const std::vector<Ref<Cell>>& proof_roots, ProofStorageStat& reads) {
+  return ProjectedBoc::run(prefix, proof_roots, reads);
 }
 
 td::Result<std::size_t> BagOfCells::serialize_to(unsigned char* buffer, std::size_t buff_size, int mode) {
@@ -1312,21 +1536,21 @@ bool VmStorageStat::add_storage(const CellSlice& cs) {
 
 void ProofStorageStat::add_loaded_cell(const Ref<DataCell>& cell, td::uint8 max_level) {
   max_level = std::min<td::uint8>(max_level, Cell::max_level);
-  auto& [status, size] = cells_[cell->get_hash(max_level)];
-  if (status == c_loaded) {
+  auto& entry = cells_[cell->get_hash(max_level)];
+  if (entry.status == c_loaded) {
     return;
   }
-  proof_size_ -= size;
-  status = c_loaded;
-  proof_size_ += size = estimate_serialized_size(cell);
+  proof_size_ -= entry.size;
+  entry.status = c_loaded;
+  proof_size_ += entry.size = estimate_serialized_size(cell);
   max_level += (cell->special_type() == CellTraits::SpecialType::MerkleProof ||
                 cell->special_type() == CellTraits::SpecialType::MerkleUpdate);
   for (unsigned i = 0; i < cell->size_refs(); ++i) {
     auto child = cell->get_ref(i);
-    auto& [child_status, child_size] = cells_[child->get_hash(max_level)];
-    if (child_status == c_none) {
-      child_status = c_prunned;
-      proof_size_ += child_size = estimate_prunned_size(child->get_level_mask().apply(max_level));
+    auto& child_entry = cells_[child->get_hash(max_level)];
+    if (child_entry.status == c_none) {
+      child_entry.status = c_prunned;
+      proof_size_ += child_entry.size = estimate_prunned_size(child->get_level_mask().apply(max_level));
     }
   }
 }
@@ -1338,14 +1562,13 @@ void ProofStorageStat::add_loaded_cell(const Ref<Cell>& cell) {
 
 void ProofStorageStat::add_loaded_cells(const ProofStorageStat& other) {
   for (const auto& [hash, x] : other.cells_) {
-    const auto& [new_status, new_size] = x;
-    auto& [old_status, old_size] = cells_[hash];
-    if (old_status >= new_status) {
+    auto& entry = cells_[hash];
+    if (entry.status >= x.status) {
       continue;
     }
-    proof_size_ -= old_size;
-    old_status = new_status;
-    proof_size_ += old_size = new_size;
+    proof_size_ -= entry.size;
+    entry.status = x.status;
+    proof_size_ += entry.size = x.size;
   }
 }
 
@@ -1355,7 +1578,7 @@ td::uint64 ProofStorageStat::estimate_proof_size() const {
 
 ProofStorageStat::CellStatus ProofStorageStat::get_cell_status(const Cell::Hash& hash) const {
   auto it = cells_.find(hash);
-  return it == cells_.end() ? c_none : it->second.first;
+  return it == cells_.end() ? c_none : it->second.status;
 }
 
 td::uint64 ProofStorageStat::estimate_prunned_size(const detail::LevelMask& level_mask) {

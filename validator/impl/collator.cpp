@@ -2575,10 +2575,11 @@ td::actor::Task<> Collator::do_collate_inner() {
       co_return td::Status::Error("cannot create new Block");
     }
   }
+  td::BufferSlice projected;
   {
     // E. create collated data
     td::ScopedRealCpuTimer::Guard timer{work_timer_, &stats_.work_time.create_collated_data};
-    if (!create_collated_data()) {
+    if (!create_collated_data(projected)) {
       co_return td::Status::Error("cannot create collated data for new Block candidate");
     }
   }
@@ -2586,7 +2587,7 @@ td::actor::Task<> Collator::do_collate_inner() {
     // F. create a block candidate
     LOG(DEBUG) << "create a Block candidate";
     td::ScopedRealCpuTimer::Guard timer{work_timer_, &stats_.work_time.create_block_candidate};
-    if (!create_block_candidate()) {
+    if (!create_block_candidate(std::move(projected))) {
       co_return td::Status::Error("cannot serialize a new Block candidate");
     }
   }
@@ -6482,7 +6483,7 @@ bool Collator::prepare_proofs() {
  *
  * @returns True if the collated data was successfully created, false otherwise.
  */
-bool Collator::create_collated_data() {
+bool Collator::create_collated_data(td::BufferSlice& projected) {
   // 1.1 store the set of used shard block descriptions
   if (!used_shard_block_descr_.empty()) {
     auto cell = collate_shard_block_descr_set();
@@ -6609,6 +6610,10 @@ bool Collator::create_collated_data() {
     FAIL_UNLESS(block::gen::t_CollatedDataSeparator.cell_pack_collated_data_separator(separator));
     collated_roots_.push_back(std::move(separator));
     state_usage_tree_->set_ignore_loads(true);
+    projected = vm::try_serialize_projected_boc(collated_roots_, new_proof_roots, collated_data_stat);
+    if (!projected.empty()) {
+      return true;
+    }
     td::HashMap<vm::CellHash, Ref<vm::Cell>> cache;
     std::function<Ref<vm::Cell>(const Ref<vm::Cell>&)> dfs = [&](const Ref<vm::Cell>& cell) -> Ref<vm::Cell> {
       auto it = cache.find(cell->get_hash());
@@ -6652,7 +6657,7 @@ bool Collator::create_collated_data() {
  *
  * @returns True if the block candidate was created successfully, false otherwise.
  */
-bool Collator::create_block_candidate() {
+bool Collator::create_block_candidate(td::BufferSlice projected) {
   auto consensus_config = config_->get_new_consensus_config(workchain());
   // 1. serialize block
   LOG(INFO) << "serializing new Block";
@@ -6670,7 +6675,9 @@ bool Collator::create_block_candidate() {
   auto blk_slice = blk_res.move_as_ok();
   // 2. serialize collated data
   td::BufferSlice cdata_slice;
-  if (collated_roots_.empty()) {
+  if (!projected.empty()) {
+    cdata_slice = std::move(projected);
+  } else if (collated_roots_.empty()) {
     cdata_slice = td::BufferSlice{0};
   } else {
     vm::BagOfCells boc_collated;

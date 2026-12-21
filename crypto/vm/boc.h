@@ -174,6 +174,8 @@ struct VmStorageStat {
 };
 
 class ProofStorageStat {
+  friend class ProjectedBoc;
+
  public:
   void add_loaded_cell(const Ref<DataCell>& cell, td::uint8 max_level = Cell::max_level);
   void add_loaded_cell(const Ref<Cell>& cell);
@@ -190,7 +192,12 @@ class ProofStorageStat {
   static td::uint64 estimate_serialized_size(const Ref<DataCell>& cell);
 
  private:
-  td::HashMap<Cell::Hash, std::pair<CellStatus, td::uint64>> cells_;
+  struct Entry {
+    CellStatus status{c_none};
+    int projection{-1};
+    td::uint64 size{0};
+  };
+  td::HashMap<Cell::Hash, Entry> cells_;
   td::uint64 proof_size_ = 0;
 };
 
@@ -281,6 +288,10 @@ class BagOfCellsLogger {
   static constexpr double LOG_SPEED_PERIOD = 120.0;
 };
 class BagOfCells {
+  friend class ProjectedBoc;
+  template <bool projected, typename WriterT>
+  td::Result<std::size_t> write_boc(WriterT& writer, int mode);
+
  public:
   enum { hash_bytes = vm::Cell::hash_bytes, default_max_roots = 16384 };
   enum Mode { WithIndex = 1, WithCRC32C = 2, WithTopHash = 4, WithIntHashes = 8, WithCacheBits = 16, max = 31 };
@@ -339,6 +350,7 @@ class BagOfCells {
     int new_idx;
     bool should_cache{false};
     bool is_root_cell{false};
+    td::uint32 proof_offset{0};  // Offset of the cell's bytes in a mode-2 projection.
     CellInfo() : ref_num(0) {
     }
     CellInfo(Ref<DataCell> _dc) : dc_ref(std::move(_dc)), ref_num(0) {
@@ -435,5 +447,10 @@ td::Status std_boc_serialize_to_file(Ref<Cell> root, td::FileFd& fd, int mode = 
                                      td::CancellationToken cancellation_token = {});
 td::Status boc_serialize_to_file_large(std::shared_ptr<CellDbReader> reader, Cell::Hash root_hash, td::FileFd& fd,
                                        int mode = 0, td::CancellationToken cancellation_token = {});
+
+// Full proofs in mode 2 only. The caller retains the ordinary builder as
+// fallback for other inputs. An empty buffer selects that fallback.
+td::BufferSlice try_serialize_projected_boc(const std::vector<Ref<Cell>>& prefix,
+                                            const std::vector<Ref<Cell>>& proof_roots, ProofStorageStat& reads);
 
 }  // namespace vm
