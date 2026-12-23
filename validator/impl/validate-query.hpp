@@ -248,6 +248,12 @@ class ValidateQuery : public td::actor::Actor {
   block::tlb::InMsgDescr t_InMsgDescr{0};
   block::tlb::OutMsgDescr t_OutMsgDescr{0};
   std::unique_ptr<vm::AugmentedDictionary> in_msg_dict_, out_msg_dict_, account_blocks_dict_;
+  struct AccountBlock {
+    StdSmcAddress address;
+    Ref<vm::Cell> transactions, state_update;
+    Ref<vm::CellSlice> old_state, new_state;
+  };
+  std::vector<AccountBlock> account_blocks_;  // Ordered by the full address
   block::ValueFlow value_flow_;
   block::CurrencyCollection import_created_, transaction_fees_, total_burned_{0}, fees_burned_{0};
   td::RefInt256 import_fees_;
@@ -392,12 +398,15 @@ class ValidateQuery : public td::actor::Actor {
   bool unpack_block_data();
   bool unpack_precheck_value_flow(Ref<vm::Cell> value_flow_root);
   bool compute_minted_amount(block::CurrencyCollection& to_mint);
-  bool precheck_one_account_update(td::ConstBitPtr acc_id, Ref<vm::CellSlice> old_value, Ref<vm::CellSlice> new_value);
+  bool unpack_account_block(td::ConstBitPtr key, Ref<vm::CellSlice> value);
+  bool precheck_one_account_update(td::ConstBitPtr acc_id, Ref<vm::CellSlice> old_value, Ref<vm::CellSlice> new_value,
+                                   AccountBlock* account);
+  bool check_account_update_hashes(AccountBlock& account);
   bool precheck_account_updates();
   bool precheck_one_transaction(td::ConstBitPtr acc_id, ton::LogicalTime trans_lt, Ref<vm::CellSlice> trans_csr,
                                 ton::Bits256& prev_trans_hash, ton::LogicalTime& prev_trans_lt,
                                 unsigned& prev_trans_lt_len, ton::Bits256& acc_state_hash);
-  bool precheck_one_account_block(td::ConstBitPtr acc_id, Ref<vm::CellSlice> acc_blk);
+  bool precheck_one_account_block(AccountBlock& account);
   bool precheck_account_transactions();
   Ref<vm::Cell> lookup_transaction(const ton::StdSmcAddress& addr, ton::LogicalTime lt) const;
   bool is_valid_transaction_ref(Ref<vm::Cell> trans_ref) const;
@@ -439,8 +448,8 @@ class ValidateQuery : public td::actor::Actor {
       std::optional<td::BufferSlice> reject_reason;
     };
 
-    CheckAccountTxs(const ValidateQuery& vq, td::actor::ActorId<ValidateQuery> vq_id, StdSmcAddress address,
-                    Ref<vm::CellSlice> acc_tr, Context ctx);
+    CheckAccountTxs(const ValidateQuery& vq, td::actor::ActorId<ValidateQuery> vq_id, AccountBlock account,
+                    Context ctx);
 
     bool try_check();
     Context extract_context();
@@ -462,7 +471,8 @@ class ValidateQuery : public td::actor::Actor {
     const ValidateQuery& vq_;
     td::actor::ActorId<ValidateQuery> vq_id_;
     StdSmcAddress address_;
-    Ref<vm::CellSlice> acc_tr_;
+    Ref<vm::Cell> acc_tr_;
+    Ref<vm::CellSlice> old_state_;
     Context ctx_;
   };
   friend CheckAccountTxs;

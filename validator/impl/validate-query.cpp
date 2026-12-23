@@ -3008,7 +3008,11 @@ bool ValidateQuery::unpack_block_data() {
     return reject_query("OutMsgDescr dictionary is invalid");
   }
   LOG(DEBUG) << "validating ShardAccountBlocks";
-  if (!account_blocks_dict_->validate_all()) {
+  if (!account_blocks_dict_->validate_check_extra(
+          [this](Ref<vm::CellSlice> value, Ref<vm::CellSlice>, td::ConstBitPtr key, int key_len) {
+            REJECT_UNLESS(key_len == 256);
+            return unpack_account_block(key, std::move(value));
+          })) {
     return reject_query("ShardAccountBlocks dictionary is invalid");
   }
   return unpack_precheck_value_flow(std::move(blk.value_flow));
@@ -3199,22 +3203,35 @@ bool ValidateQuery::compute_minted_amount(block::CurrencyCollection& to_mint) {
   return true;
 }
 
+bool ValidateQuery::unpack_account_block(td::ConstBitPtr key, Ref<vm::CellSlice> value) {
+  block::gen::AccountBlock::Record record;
+  REJECT_UNLESS(tlb::csr_unpack(std::move(value), record));
+  if (record.account_addr != key) {
+    return reject_query("AccountBlock of account "s + key.to_hex(256) + " appears to belong to another account " +
+                        record.account_addr.to_hex());
+  }
+  auto transactions = vm::DictionaryBase::construct_root_from(*record.transactions);
+  REJECT_UNLESS(transactions.not_null());
+  account_blocks_.push_back({record.account_addr, std::move(transactions), std::move(record.state_update), {}, {}});
+  return true;
+}
+
 /**
  * Pre-validates the update of an account in a query.
  *
  * @param acc_id The 256-bit account address.
  * @param old_value The old value of the account serialized as ShardAccount. Can be null.
  * @param new_value The new value of the account serialized as ShardAccount. Can be null.
+ * @param account The matching AccountBlock, or null if missing.
  *
- * @returns True if the accounts passes preliminary checks, false otherwise.
+ * @returns True if the account passes preliminary checks, false otherwise.
  */
 bool ValidateQuery::precheck_one_account_update(td::ConstBitPtr acc_id, Ref<vm::CellSlice> old_value,
-                                                Ref<vm::CellSlice> new_value) {
+                                                Ref<vm::CellSlice> new_value, AccountBlock* account) {
   LOG(DEBUG) << "checking update of account " << acc_id.to_hex(256);
   old_value = ps_.account_dict_->extract_value(std::move(old_value));
   new_value = ns_.account_dict_->extract_value(std::move(new_value));
-  auto acc_blk_root = account_blocks_dict_->lookup(acc_id, 256);
-  if (acc_blk_root.is_null()) {
+  if (!account) {
     if (verbosity >= 3 * 0) {
       FLOG(INFO) {
         sb << "state of account " << workchain() << ":" << acc_id.to_hex(256)
@@ -3243,19 +3260,20 @@ bool ValidateQuery::precheck_one_account_update(td::ConstBitPtr acc_id, Ref<vm::
                           " failed to pass hand-written validity checks for ShardAccount");
     }
   }
-  block::gen::AccountBlock::Record acc_blk;
+  account->old_state = std::move(old_value);
+  account->new_state = std::move(new_value);
+  return check_account_update_hashes(*account);
+}
+
+bool ValidateQuery::check_account_update_hashes(AccountBlock& account) {
+  auto acc_id = account.address.cbits();
   block::gen::HASH_UPDATE::Record hash_upd;
-  if (!(tlb::csr_unpack(std::move(acc_blk_root), acc_blk) &&
-        tlb::type_unpack_cell(std::move(acc_blk.state_update), block::gen::t_HASH_UPDATE_Account, hash_upd))) {
+  if (!tlb::type_unpack_cell(std::move(account.state_update), block::gen::t_HASH_UPDATE_Account, hash_upd)) {
     return reject_query("cannot extract (HASH_UPDATE Account) from the AccountBlock of "s + acc_id.to_hex(256));
   }
-  if (acc_blk.account_addr != acc_id) {
-    return reject_query("AccountBlock of account "s + acc_id.to_hex(256) + " appears to belong to another account " +
-                        acc_blk.account_addr.to_hex());
-  }
   Ref<vm::Cell> old_state, new_state;
-  if (!(block::tlb::t_ShardAccount.extract_account_state(old_value, old_state) &&
-        block::tlb::t_ShardAccount.extract_account_state(new_value, new_state))) {
+  if (!(block::tlb::t_ShardAccount.extract_account_state(account.old_state, old_state) &&
+        block::tlb::t_ShardAccount.extract_account_state(account.new_state, new_state))) {
     return reject_query("cannot extract Account from the ShardAccount of "s + acc_id.to_hex(256));
   }
   if (hash_upd.old_hash != old_state->get_hash().bits()) {
@@ -3279,12 +3297,17 @@ bool ValidateQuery::precheck_account_updates() {
   try {
     REJECT_UNLESS(ps_.account_dict_);
     REJECT_UNLESS(ns_.account_dict_);
+    auto it = account_blocks_.begin();
     if (!ps_.account_dict_->scan_diff(
             *ns_.account_dict_,
-            [this](td::ConstBitPtr key, int key_len, Ref<vm::CellSlice> old_val_extra,
-                   Ref<vm::CellSlice> new_val_extra) {
+            [&](td::ConstBitPtr key, int key_len, Ref<vm::CellSlice> old_val_extra, Ref<vm::CellSlice> new_val_extra) {
               REJECT_UNLESS(key_len == 256);
-              return precheck_one_account_update(key, std::move(old_val_extra), std::move(new_val_extra));
+              // scan_diff visits changed addresses in the same ascending unsigned order as account_blocks_
+              while (it != account_blocks_.end() && it->address.compare(key) < 0) {
+                ++it;
+              }
+              auto* account = it != account_blocks_.end() && it->address == key ? &*it : nullptr;
+              return precheck_one_account_update(key, std::move(old_val_extra), std::move(new_val_extra), account);
             },
             vm::DictionaryFixed::check_new_aug)) {
       return reject_query("invalid ShardAccounts dictionary in the new state");
@@ -3378,47 +3401,34 @@ bool ValidateQuery::precheck_one_transaction(td::ConstBitPtr acc_id, ton::Logica
 /**
  * Pre-validates an AccountBlock and all transactions in it.
  *
- * @param acc_id The 256-bit account address.
- * @param acc_blk_root The root of the AccountBlock.
+ * @param account The decoded AccountBlock together with its shard state entries.
  *
  * @returns True if the AccountBlock passes pre-checks, false otherwise.
  */
-bool ValidateQuery::precheck_one_account_block(td::ConstBitPtr acc_id, Ref<vm::CellSlice> acc_blk_root) {
+bool ValidateQuery::precheck_one_account_block(AccountBlock& account) {
+  auto acc_id = account.address.cbits();
   LOG(DEBUG) << "checking AccountBlock for " << acc_id.to_hex(256);
   if (!acc_id.equals(shard_pfx_.bits(), shard_pfx_len_)) {
     return reject_query("new block "s + id_.to_str() + " contains AccountBlock for account " + acc_id.to_hex(256) +
                         " not belonging to the block's shard " + shard_.to_str());
   }
-  REJECT_UNLESS(acc_blk_root.not_null());
-  block::gen::AccountBlock::Record acc_blk;
-  block::gen::HASH_UPDATE::Record hash_upd;
-  if (!(tlb::csr_unpack(acc_blk_root, acc_blk) &&
-        tlb::type_unpack_cell(std::move(acc_blk.state_update), block::gen::t_HASH_UPDATE_Account, hash_upd))) {
-    return reject_query("cannot extract (HASH_UPDATE Account) from the AccountBlock of "s + acc_id.to_hex(256));
-  }
-  if (acc_blk.account_addr != acc_id) {
-    return reject_query("AccountBlock of account "s + acc_id.to_hex(256) + " appears to belong to another account " +
-                        acc_blk.account_addr.to_hex());
+  if (account.state_update.not_null()) {
+    // scan_diff in precheck_account_updates skips unchanged accounts, but they may still have transactions
+    account.old_state = ps_.account_dict_->lookup(acc_id, 256);
+    account.new_state = ns_.account_dict_->lookup(acc_id, 256);
+    if (!check_account_update_hashes(account)) {
+      return false;
+    }
   }
   block::tlb::ShardAccount::Record old_state, new_state;
-  if (!(old_state.unpack(ps_.account_dict_->lookup(acc_id, 256)) &&
-        new_state.unpack(ns_.account_dict_->lookup(acc_id, 256)))) {
+  if (!(old_state.unpack(account.old_state) && new_state.unpack(std::move(account.new_state)))) {
     return reject_query("cannot extract Account from the ShardAccount of "s + acc_id.to_hex(256));
-  }
-  if (hash_upd.old_hash != old_state.account->get_hash().bits()) {
-    return reject_query("(HASH_UPDATE Account) from the AccountBlock of "s + acc_id.to_hex(256) +
-                        " has incorrect old hash");
-  }
-  if (hash_upd.new_hash != new_state.account->get_hash().bits()) {
-    return reject_query("(HASH_UPDATE Account) from the AccountBlock of "s + acc_id.to_hex(256) +
-                        " has incorrect new hash");
   }
   // gen::t_AccountBlock and tlb::t_AccountBlock already validated earlier
   unsigned last_trans_lt_len = 1;
-  ton::Bits256 acc_state_hash = hash_upd.old_hash;
+  ton::Bits256 acc_state_hash = old_state.account->get_hash().bits();
   try {
-    vm::AugmentedDictionary trans_dict{vm::DictNonEmpty(), std::move(acc_blk.transactions), 64,
-                                       block::tlb::aug_AccountTransactions};
+    vm::AugmentedDictionary trans_dict{account.transactions, 64, block::tlb::aug_AccountTransactions};
     td::BitArray<64> min_trans, max_trans;
     if (trans_dict.get_minmax_key(min_trans).is_null() || trans_dict.get_minmax_key(max_trans, true).is_null()) {
       return reject_query("cannot extract minimal and maximal keys from the transaction dictionary of account "s +
@@ -3447,7 +3457,7 @@ bool ValidateQuery::precheck_one_account_block(td::ConstBitPtr acc_id, Ref<vm::C
                                     << old_state.last_trans_hash.to_hex() << " but the new state claims that it is "
                                     << new_state.last_trans_lt << ":" << new_state.last_trans_hash.to_hex());
     }
-    if (acc_state_hash != hash_upd.new_hash) {
+    if (acc_state_hash != new_state.account->get_hash().bits()) {
       return reject_query("final state hash mismatch in (HASH_UPDATE Account) for account "s + acc_id.to_hex(256));
     }
   } catch (vm::VmError& err) {
@@ -3465,15 +3475,11 @@ bool ValidateQuery::precheck_one_account_block(td::ConstBitPtr acc_id, Ref<vm::C
 bool ValidateQuery::precheck_account_transactions() {
   LOG(INFO) << "pre-checking all AccountBlocks, and all transactions of all accounts";
   try {
-    REJECT_UNLESS(account_blocks_dict_);
-    if (!account_blocks_dict_->validate_check_extra(
-            [this](Ref<vm::CellSlice> value, Ref<vm::CellSlice> extra, td::ConstBitPtr key, int key_len) {
-              REJECT_UNLESS(key_len == 256);
-              return precheck_one_account_block(key, std::move(value)) ||
-                     reject_query("invalid AccountBlock for account "s + key.to_hex(256) + " in the new block "s +
-                                  id_.to_str());
-            })) {
-      return reject_query("invalid ShardAccountBlock dictionary in the new block "s + id_.to_str());
+    for (auto& account : account_blocks_) {
+      if (!precheck_one_account_block(account)) {
+        return reject_query("invalid AccountBlock for account "s + account.address.to_hex() + " in the new block " +
+                            id_.to_str());
+      }
     }
   } catch (vm::VmError& err) {
     return reject_query("invalid ShardAccountBlocks dictionary: "s + err.get_msg());
@@ -3490,12 +3496,12 @@ bool ValidateQuery::precheck_account_transactions() {
  * @returns A reference to the transaction if found, null otherwise.
  */
 Ref<vm::Cell> ValidateQuery::lookup_transaction(const ton::StdSmcAddress& addr, ton::LogicalTime lt) const {
-  block::gen::AccountBlock::Record ab_rec;
-  if (!account_blocks_dict_ || !tlb::csr_unpack_safe(account_blocks_dict_->lookup(addr), ab_rec)) {
+  auto it = std::lower_bound(account_blocks_.begin(), account_blocks_.end(), addr,
+                             [](const AccountBlock& block, const StdSmcAddress& key) { return block.address < key; });
+  if (it == account_blocks_.end() || it->address != addr) {
     return {};
   }
-  vm::AugmentedDictionary trans_dict{vm::DictNonEmpty(), std::move(ab_rec.transactions), 64,
-                                     block::tlb::aug_AccountTransactions};
+  vm::AugmentedDictionary trans_dict{it->transactions, 64, block::tlb::aug_AccountTransactions};
   return trans_dict.lookup_ref(td::BitArray<64>{(long long)lt});
 }
 
@@ -5772,8 +5778,7 @@ std::unique_ptr<block::Account> ValidateQuery::CheckAccountTxs::make_account_fro
 }
 
 /**
- * Retreives an Account object from the data in the shard state.
- * Accounts are cached in the ValidatorQuery's map.
+ * Builds the account from the previously checked ShardAccount.
  * Similar to `Collator::make_account()`.
  *
  * @param addr The 256-bit address of the account.
@@ -5782,8 +5787,7 @@ std::unique_ptr<block::Account> ValidateQuery::CheckAccountTxs::make_account_fro
  *          Returns nullptr if an error occured.
  */
 std::unique_ptr<block::Account> ValidateQuery::CheckAccountTxs::unpack_account(td::ConstBitPtr addr) {
-  auto dict_entry = vq_.ps_.account_dict_->lookup_extra(addr, 256);
-  auto new_acc = make_account_from(addr, std::move(dict_entry.first));
+  auto new_acc = make_account_from(addr, std::move(old_state_));
   if (!new_acc) {
     reject_query("cannot load state of account "s + addr.to_hex(256) + " from previous shardchain state");
     return {};
@@ -6418,11 +6422,12 @@ bool ValidateQuery::CheckAccountTxs::check_one_transaction(block::Account& accou
 }
 
 ValidateQuery::CheckAccountTxs::CheckAccountTxs(const ValidateQuery& vq, td::actor::ActorId<ValidateQuery> vq_id,
-                                                StdSmcAddress address, Ref<vm::CellSlice> acc_tr, Context ctx)
+                                                AccountBlock account, Context ctx)
     : vq_(vq)
     , vq_id_(std::move(vq_id))
-    , address_(std::move(address))
-    , acc_tr_(std::move(acc_tr))
+    , address_(account.address)
+    , acc_tr_(std::move(account.transactions))
+    , old_state_(std::move(account.old_state))
     , ctx_(std::move(ctx)) {
 }
 
@@ -6438,17 +6443,13 @@ bool ValidateQuery::CheckAccountTxs::try_check() {
   }
   td::ScopedRealCpuTimer timer{ctx_.work_time.check_transactions_other};
   try {
-    block::gen::AccountBlock::Record acc_blk;
-    REJECT_UNLESS(tlb::csr_unpack(std::move(acc_tr_), acc_blk));
-    REJECT_UNLESS(acc_blk.account_addr == address_);
     auto account_p = unpack_account(address_.cbits());
     if (!account_p) {
       return reject_query("cannot unpack old state of account "s + address_.to_hex());
     }
     auto& account = *account_p;
     REJECT_UNLESS(account.addr == address_);
-    vm::AugmentedDictionary trans_dict{vm::DictNonEmpty(), std::move(acc_blk.transactions), 64,
-                                       block::tlb::aug_AccountTransactions};
+    vm::AugmentedDictionary trans_dict{std::move(acc_tr_), 64, block::tlb::aug_AccountTransactions};
     td::BitArray<64> min_trans, max_trans;
     REJECT_UNLESS(trans_dict.get_minmax_key(min_trans).not_null());
     REJECT_UNLESS(trans_dict.get_minmax_key(max_trans, true).not_null());
@@ -6613,28 +6614,28 @@ bool ValidateQuery::check_account_failures() {
  */
 bool ValidateQuery::check_transactions() {
   LOG(INFO) << "checking all transactions";
+  auto accounts = std::move(account_blocks_);
+  bool result = true;
   size_t accounts_count = 0;
-  bool result = account_blocks_dict_->check_for_each_extra(
-      [this, &accounts_count](Ref<vm::CellSlice> value, Ref<vm::CellSlice> extra, td::ConstBitPtr key, int key_len) {
-        REJECT_UNLESS(key_len == 256);
-        accounts_count++;
-        StdSmcAddress address = key;
-        if (parallel_accounts_validation_) {
-          pending++;
-          LOG(INFO) << "starting actor #" << accounts_count << " for account " << address.to_hex();
-          td::actor::create_actor<CheckAccountTxs>(PSTRING() << get_name() << ":#" << accounts_count, *this,
-                                                   actor_id(this), address, std::move(value),
-                                                   load_check_account_transactions_context(address))
-              .release();
-          return true;
-        } else {
-          CheckAccountTxs checker(*this, actor_id(this), address, std::move(value),
-                                  load_check_account_transactions_context(address));
-          bool result = checker.try_check();
-          save_account_transactions_context(address, checker.extract_context());
-          return result;
-        }
-      });
+  for (auto& account : accounts) {
+    accounts_count++;
+    StdSmcAddress address = account.address;
+    if (parallel_accounts_validation_) {
+      pending++;
+      LOG(INFO) << "starting actor #" << accounts_count << " for account " << address.to_hex();
+      td::actor::create_actor<CheckAccountTxs>(PSTRING() << get_name() << ":#" << accounts_count, *this, actor_id(this),
+                                               std::move(account), load_check_account_transactions_context(address))
+          .release();
+    } else {
+      CheckAccountTxs checker(*this, actor_id(this), std::move(account),
+                              load_check_account_transactions_context(address));
+      result = checker.try_check();
+      save_account_transactions_context(address, checker.extract_context());
+      if (!result) {
+        break;
+      }
+    }
+  }
   if (accounts_count == 0 && parallel_accounts_validation_) {
     parallel_accounts_validation_ = false;
   }
